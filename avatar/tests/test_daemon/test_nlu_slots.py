@@ -1,8 +1,10 @@
 from datetime import timedelta
 from enum import Enum
 from unittest import TestCase
-from grammatron import Template, VariableDub, TimedeltaDub, OrdinalDub, OptionsDub
-from avatar.daemon.streaming_stt_service.nlu_slots import slots_to_text, text_to_slots, slots_to_values
+from grammatron import Template, VariableDub, TimedeltaDub, CardinalDub, OrdinalDub, OptionsDub, PluralAgreement
+from avatar.daemon.streaming_stt_service.nlu_slots import (
+    slots_to_text, text_to_slots, slots_to_values, needs_option, option_variable, template_options,
+)
 
 
 class Day(Enum):
@@ -45,3 +47,31 @@ class SlotsFormatTestCase(TestCase):
         self.assertIsNone(slots_to_values(CANCEL_TIMER, dict(index='11')))
         self.assertIsNone(slots_to_values(CHARACTER, dict(character='Cliff')))
         self.assertIsNone(slots_to_values(CHARACTER, dict(dish='tea')))
+
+
+class TemplateOptionsTestCase(TestCase):
+    def test_options(self):
+        self.assertEqual(('delta', {'Today': Day.Today, 'Tomorrow': Day.Tomorrow}), (option_variable(DATE), template_options(DATE)))
+        self.assertEqual({'Ocean': 'Ocean', 'Forest': 'Forest'}, template_options(CHARACTER))
+        for template in (SET_TIMER, CANCEL_TIMER):
+            self.assertEqual((None, {}), (option_variable(template), template_options(template)))
+
+    def test_options_of_all_the_languages(self):
+        template = Template(
+            en=f"Play {VariableDub('style', OptionsDub(dict(Jazz=1, Blues=2)))}",
+            ru=f"Поставь {VariableDub('style', OptionsDub(dict(Джаз=1, Блюз=2)))}",
+        )
+        self.assertEqual({'Jazz': 1, 'Blues': 2, 'Джаз': 1, 'Блюз': 2}, template_options(template))
+
+    def test_several_variables_with_options(self):
+        rooms = OptionsDub(['kitchen', 'hall'])
+        walk = Template(f"From the {VariableDub('start', rooms)} to the {VariableDub('end', rooms)}")
+        self.assertEqual((None, {}, False), (option_variable(walk), template_options(walk), needs_option(walk)))
+
+    def test_option_inside_an_agreement(self):
+        fruit = VariableDub('fruit', OptionsDub(['apple', 'pear']))
+        buy = Template(f"Buy {PluralAgreement(VariableDub('amount', CardinalDub(1, 100)), fruit)}")
+        self.assertEqual(({}, False), (template_options(buy), needs_option(buy)))
+
+    def test_needs_option(self):
+        self.assertEqual([True, False, False, False], [needs_option(template) for template in (CHARACTER, DATE, SET_TIMER, CANCEL_TIMER)])

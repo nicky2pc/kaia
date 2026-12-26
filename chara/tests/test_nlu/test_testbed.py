@@ -14,10 +14,12 @@ from avatar.daemon import (
     TemplatesRecognitionRequest, State, SoundEvent, StreamingSTTService, WhisperKenLMSTTService, IntentsPack, MAIN_CONTEXT,
 )
 from avatar.daemon.common import TickEvent, SoundStreamingStartEvent, SoundStreamingEndEvent
+from avatar.daemon.streaming_stt_service.nlu_hypotheses import Command
+from avatar.daemon.streaming_stt_service.nlu_service import Hearing
 from avatar.messaging import AvatarDaemon, AvatarClient
-from avatar.messaging.processing.filters import IProcessingFilter, ExceptionFilter, MaxTimeFilter
+from avatar.messaging.processing.filters import IProcessingFilter, ExceptionFilter, MaxTimeFilter, MessageFoundFilter
 from chara.nlu.testbed import (
-    TestbedIntents, TestbedService, TestbedChatService, ReportingNLUService, NLUReportEvent,
+    TestbedIntents, TestbedService, TestbedChatService, ReportingNLUService, NLUReportEvent, HearingReport,
     SilenceSkippingWhisperKenLMSTTService, loudest_window_level, TestbedDaemonSettings, Stt, NLULatency,
 )
 
@@ -37,9 +39,9 @@ class ChromaMock(ISelfManagingDecider):
     def get_name(self):
         return 'Chroma'
 
-    def find_neighbors(self, text: str, k: int = 5, collection_name: str | None = None) -> list[dict]:
-        return [dict(text='Call Naruto', intent=CALL.get_name(), distance=0.05),
-                dict(text="What's the weather like?", intent=WEATHER.get_name(), distance=0.4)]
+    def classify(self, texts: list[str], collection_name: str | None = None, by_nearest: bool = False) -> list[dict[str, float]]:
+        is_call = ('Call Naruto', 'Call Yuki', 'Call person now')
+        return [{CALL.get_name(): 0.5 if text in is_call else -0.5, WEATHER.get_name(): -0.5, 'none': -0.5} for text in texts]
 
 
 class LlamaLoraServerMock(ISelfManagingDecider):
@@ -48,6 +50,19 @@ class LlamaLoraServerMock(ISelfManagingDecider):
 
     def completion(self, task_name: str, prompt: str, max_tokens: int = 32):
         return f'\nintent: {_label(CALL)}\nperson: Naruto'
+
+
+class NemotronMock(ISelfManagingDecider):
+    """The second model hears the name better than the first one"""
+    def get_name(self):
+        return 'Nemotron'
+
+    def load_model(self, model: str):
+        pass
+
+    def transcribe(self, file, language: str = 'auto', model: str | None = None, expected_words: list[str] | None = None) -> dict:
+        found = [dict(word='Todoroki', confidence=0.9, heard='Todoraki', before='Call', after='now')] if 'Todoroki' in expected_words else []
+        return dict(text='Call Todoraki now', found=found)
 
 
 class ReportInChatFilter(IProcessingFilter):
@@ -59,7 +74,7 @@ class ReportInChatFilter(IProcessingFilter):
 class TestbedTestCase(TestCase):
     def run_testbed(self, stop, *messages):
         """Runs until a message of type `stop`, until the filter `stop` fires, or until the queue is empty if it is None"""
-        with BrainBox.Api.serverless_test([ChromaMock(), LlamaLoraServerMock(), Collector()]) as api:
+        with BrainBox.Api.serverless_test([ChromaMock(), LlamaLoraServerMock(), NemotronMock(), Collector()]) as api:
             proc = AvatarDaemon(AvatarClient.default(), timeout_in_pull_in_seconds=0)
             proc.rules.bind(TestbedService(TestbedIntents.get_templates()))
             proc.rules.bind(TestbedChatService())
@@ -80,8 +95,10 @@ class TestbedTestCase(TestCase):
         messages = self.run_testbed(NLUReportEvent, TextEvent('Call Naruto'))
         report = _last(messages, NLUReportEvent)
         self.assertEqual('Call Naruto', report.text)
-        self.assertEqual(2, len(report.neighbors))
-        self.assertEqual(f'\nintent: {_label(CALL)}\nperson: Naruto', report.slots)
+        (hearing,) = report.hearings
+        self.assertEqual([f'{_label(CALL)} Naruto', _label(WEATHER), 'none'], list(hearing.commands))
+        self.assertGreater(hearing.commands[f'{_label(CALL)} Naruto'], 0.9)
+        self.assertEqual(f'\nintent: {_label(CALL)}\nperson: Naruto', hearing.slots)
         self.assertIsInstance(report.recognition, Utterance)
         self.assertEqual({'person': 'Naruto'}, report.recognition.value)
         self.assertEqual(report.file_id, _last(messages, RecognitionEvent).file_id)
@@ -110,6 +127,21 @@ class TestbedTestCase(TestCase):
         self.assertLessEqual(latency.stt_finished, latency.ner_finished)
         self.assertLessEqual(max(latency.chroma_finished, latency.ner_finished), latency.emitted)
 
+    def test_second_model_is_reported(self):
+        messages = self.run_testbed(
+            MessageFoundFilter(NLUReportEvent),
+            STTTrainingCommand([IntentsPack(MAIN_CONTEXT, tuple(TestbedIntents.get_templates()))]),
+            NLUTextEvent('recording.wav', 'Coal Todoraki', TemplatesRecognitionRequest(), found=[]),
+        )
+        report = _last(messages, NLUReportEvent)
+        self.assertEqual({'person': 'Todoroki'}, report.recognition.value)
+        first, second = report.hearings
+        self.assertEqual(('Coal Todoraki', []), (first.text, first.found))
+        self.assertEqual(('Call Todoraki now', ['Todoroki']), (second.text, [option['word'] for option in second.found]))
+        self.assertEqual(f'{_label(CALL)} Todoroki', next(iter(second.commands)))
+        latency = report.latency
+        self.assertLess(max(latency.chroma_finished, latency.ner_finished), latency.second_model_finished)
+
     def test_recognized_speech_is_not_sent_again(self):
         messages = self.run_testbed(None, TextEvent('Call Naruto', file_id='recording.wav'))
         self.assertFalse(any(isinstance(m, NLUTextEvent) for m in messages))
@@ -117,33 +149,41 @@ class TestbedTestCase(TestCase):
 
 class NLUReportTestCase(TestCase):
     def test_to_str(self):
+        found = dict(word='Naruto', confidence=0.934, heard='Narota', before='Call', after='')
         report = NLUReportEvent(
-            'file', 'Call Naruto',
-            [dict(text='Call Naruto', intent=CALL.get_name(), distance=0.05)],
-            '\nintent: TestbedIntents.call\nperson: Naruto',
+            'file', 'Call Narota',
+            [HearingReport(
+                'Call Narota', [found], {'TestbedIntents.call Naruto': 0.912, 'TestbedIntents.weather': 0.01},
+                '\nintent: TestbedIntents.call\nperson: Narota',
+            )],
             CALL.utter(dict(person='Naruto')),
         )
         self.assertEqual(
-            'text: Call Naruto\n'
-            'neighbors:\n'
-            '  0.050 TestbedIntents.call: Call Naruto\n'
-            'slots: intent: TestbedIntents.call | person: Naruto\n'
+            'text: Call Narota\n'
+            "options: 0.93 Naruto (heard 'Narota')\n"
+            'commands: 0.91 TestbedIntents.call Naruto | 0.01 TestbedIntents.weather\n'
+            'slots: intent: TestbedIntents.call | person: Narota\n'
             "recognized: TestbedIntents.call {'person': 'Naruto'}",
             report.to_str(),
         )
 
     def test_not_recognized(self):
-        report = NLUReportEvent('file', 'Pass the salt', None, '\nintent: none', 'Pass the salt')
-        self.assertEqual('text: Pass the salt\nslots: intent: none\nrecognized: nothing', report.to_str())
+        hearings = [HearingReport('Pass the salt', [], {}, '\nintent: none'), HearingReport('Pass the salt.', None, {}, None)]
+        report = NLUReportEvent('file', 'Pass the salt', hearings, 'Pass the salt')
+        self.assertEqual('text: Pass the salt\nslots: intent: none\nsecond model: Pass the salt.\nrecognized: nothing', report.to_str())
+
+    def test_option_that_is_not_in_the_list(self):
+        hearing = Hearing('Call mom', [], probabilities={Command('none'): 0.05, Command(CALL.get_name(), is_listed=False): 0.9})
+        self.assertEqual(['TestbedIntents.call (not in the list)', 'none'], list(HearingReport.create(hearing).commands))
 
     def test_latency_to_str(self):
         t = datetime(2026, 11, 1, 12, 0, 0)
         latency = NLULatency(
             t, t + timedelta(seconds=2), t + timedelta(seconds=2.5),
-            t + timedelta(seconds=2.6), t + timedelta(seconds=2.8), t + timedelta(seconds=3),
+            t + timedelta(seconds=2.6), t + timedelta(seconds=2.8), t + timedelta(seconds=2.9), t + timedelta(seconds=3),
         )
         self.assertEqual(
-            'latency: recorded 12:00:00.000-12:00:02.000 (2.00s) | stt +0.50s | chroma +0.10s | ner +0.30s | emitted +1.00s',
+            'latency: recorded 12:00:00.000-12:00:02.000 (2.00s) | stt +0.50s | chroma +0.10s | ner +0.30s | second model +0.40s | emitted +1.00s',
             latency.to_str(),
         )
 
@@ -167,13 +207,19 @@ class SttTestCase(TestCase):
         self.assertIsInstance(services[Stt.NEMOTRON_LANGUAGES], StreamingSTTService)
         self.assertIsInstance(services[Stt.WHISPER_KENLM], WhisperKenLMSTTService)
 
+    def test_second_model_is_of_nemotron(self):
+        app = SimpleNamespace(brainbox_api=None)
+        models = [TestbedDaemonSettings(stt=stt).create_nlu_service(app, State()).second_model for stt in (Stt.NEMOTRON, Stt.WHISPER_KENLM)]
+        self.assertEqual(['offline', None], models)
+
     def test_unknown_stt(self):
         with self.assertRaises(ValueError):
             TestbedDaemonSettings(stt='vosk').create_stt_service(SimpleNamespace(brainbox_cache_folder='cache'), State())
 
 
-def _report(file_id: str, text: str) -> NLUReportEvent:
-    return NLUReportEvent(file_id, text, None, '\nintent: TestbedIntents.call\nperson: Naruto', CALL.utter(dict(person='Naruto')))
+def _report(file_id: str, text: str, second: str | None = None) -> NLUReportEvent:
+    hearings = [HearingReport(heard, [], {}, None) for heard in (text, second) if heard is not None]
+    return NLUReportEvent(file_id, text, hearings, '' if hearings[-1].text == '' else CALL.utter(dict(person='Naruto')))
 
 
 class TestbedChatServiceTestCase(TestCase):
@@ -236,6 +282,22 @@ class TestbedChatServiceTestCase(TestCase):
         (command,) = service.on_report(_report('recording.wav', ''))
         self.assertEqual(ChatCommand.MessageType.system, command.type)
         self.assertEqual({}, service.held_reports)
+
+    def test_command_of_the_second_model(self):
+        """The first model has heard nothing, but the command is recognized, so the recording gets its TextEvent"""
+        service = TestbedChatService()
+        self.assertEqual((), service.on_report(_report('recording.wav', '', 'Call Naruto')))
+        message, report = service.on_event(TextEvent(CALL.utter(dict(person='Naruto')), file_id='recording.fixed.wav'))
+        self.assertEqual('Call Naruto', message.text)
+        self.assertTrue(report.text.startswith('text: \nsecond model: Call Naruto\nrecognized: TestbedIntents.call'))
+
+    def test_empty_free_speech(self):
+        """Its report has no hearings, since the commands are not looked for in it"""
+        service = TestbedChatService()
+        service.on_report(NLUReportEvent('recording.wav', '', [], None))
+        message, report = service.on_event(TextEvent('nothing', file_id='recording.wav'))
+        self.assertEqual('', message.text)
+        self.assertEqual('text: \nrecognized: nothing', report.text)
 
     def test_report_without_text_is_shown_after_a_while(self):
         service = TestbedChatService()

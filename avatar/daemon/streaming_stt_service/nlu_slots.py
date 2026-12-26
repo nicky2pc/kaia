@@ -16,7 +16,7 @@ import re
 from datetime import timedelta
 from typing import Any
 from grammatron import (
-    Template, LanguageDispatchDub, VariableDub, DubParameters, TimedeltaDub, CategoricalVariableDub,
+    Template, LanguageDispatchDub, VariableDub, DubParameters, TimedeltaDub, CategoricalVariableDub, OptionsDub,
 )
 from grammatron.dubs.implementation.int_dub import _IntDub
 
@@ -88,6 +88,44 @@ def template_variables(template: Template) -> dict[str, VariableDub]:
                 if isinstance(leaf, VariableDub):
                     variables.setdefault(leaf.name, leaf)
     return variables
+
+
+def _sequences(template: Template) -> list[tuple[VariableDub, ...]]:
+    """
+    The variables of each sequence of the template, in all its languages. Those inside an agreement, "two apples", are not here:
+    the dataset does not put the names of the variables in their places either
+    """
+    return [
+        tuple(dub for dub in sequence.sequence if isinstance(dub, VariableDub))
+        for sequences in template.get_language_to_sequences().values() for sequence in sequences
+    ]
+
+
+def has_options(variable: VariableDub) -> bool:
+    return isinstance(variable.dub, OptionsDub)
+
+
+def option_variable(template: Template) -> str | None:
+    """The name of the only variable with options. If there are several, it is not known which of them a heard option is for"""
+    names = [name for name, variable in template_variables(template).items() if has_options(variable)]
+    return names[0] if len(names) == 1 else None
+
+
+def template_options(template: Template) -> dict[str, Any]:
+    """The value for each text of an option of `option_variable`, in all the languages of the template"""
+    name, options = option_variable(template), {}
+    for sequence in _sequences(template):
+        for variable in sequence:
+            if variable.name == name:
+                for value, texts in variable.dub.value_to_strs.items():
+                    options |= {text: value for text in texts if text not in options}
+    return options
+
+
+def needs_option(template: Template) -> bool:
+    """Whether the command cannot be said without an option"""
+    name = option_variable(template)
+    return name is not None and all(any(variable.name == name for variable in sequence) for sequence in _sequences(template))
 
 
 def slots_to_values(template: Template, slots: dict[str, str]) -> dict[str, Any] | None:

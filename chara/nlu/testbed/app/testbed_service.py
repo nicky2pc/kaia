@@ -57,7 +57,7 @@ class TestbedChatService(ChatService):
         # A typed text is already in the chat, and an empty or failed recognition gets no TextEvent
         if message.file_id.startswith(TYPED_PREFIX) or message.error is not None:
             return (self._report(message),)
-        if message.text is None or message.text.strip() == '':
+        if message.recognition == '':
             return (self._report(message),)
         recording = _recording(message.file_id)
         if recording in self.held_texts:
@@ -90,8 +90,9 @@ class TestbedChatService(ChatService):
         return tuple(commands)
 
     def _show(self, report: NLUReportEvent) -> tuple[ChatCommand, ...]:
-        # The text that was heard, not the template of the recognized command
-        return ChatCommand(report.text, ChatCommand.MessageType.from_user), self._report(report)
+        # The text that was heard, not the template of the recognized command. If it is empty, the second model has heard the command
+        text = report.text or (report.hearings[-1].text if len(report.hearings) > 0 else '')
+        return ChatCommand(text, ChatCommand.MessageType.from_user), self._report(report)
 
     def _report(self, report: NLUReportEvent) -> ChatCommand:
         languages = self._languages(report)

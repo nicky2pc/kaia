@@ -48,6 +48,9 @@ class TestbedDaemonSettings(AvatarDaemonAppSettings):
         ner = NerTrainingPipeline()
         return ReportingNLUService(
             slots_adapter=ner.ADAPTER, slots_model=ner.model_id, intent_source=self.intent_source, brainbox_api=app.brainbox_api,
+            # The second model is a model of Nemotron, which is not installed with WhisperKenLM
+            second_model=None if self.stt == Stt.WHISPER_KENLM else 'offline',
+            second_model_time_limit=29,  # STTIntegrationService of the testbed waits for 30 seconds
         )
 
     def create_testbed_service(self, app: KaiaApp, state: State):

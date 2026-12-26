@@ -4,7 +4,8 @@ from pathlib import Path
 from brainbox.deciders import Nemotron
 from ..common import message_handler, AvatarService, State, SoundStreamingStartEvent
 from ..brainbox_service import BrainBoxService
-from ..stt_service import IRecognitionRequest, TemplatesRecognitionRequest, FreeSpeechRecognitionRequest
+from ..stt_service import IRecognitionRequest, STTTrainingCommand, TemplatesRecognitionRequest, FreeSpeechRecognitionRequest
+from .nlu_slots import template_options
 from .nlu_text_event import NLUTextEvent
 
 
@@ -18,7 +19,7 @@ class StreamingSTTService(AvatarService):
                  ):
         """
         With `languages`, the templates are recognized in each of these languages at once, and the text of the most
-        confident stream is chosen with `choose_text`. `auto` alone takes Russian for Ukrainian or Vietnamese,
+        confident stream is chosen with `choose_language`. `auto` alone takes Russian for Ukrainian or Vietnamese,
         and a language outside of `languages` is never chosen. It takes `len(languages)` times the computation of `auto`.
         """
         self.state = state
@@ -27,9 +28,15 @@ class StreamingSTTService(AvatarService):
         self.nemotron_model = nemotron_model
         self.languages = languages
         self.requested: IRecognitionRequest|None = None
+        self.expected_words: dict[str, list[str]] = {}  # the options of the commands, by context
 
     def requires_brainbox(self):
         return True
+
+    @message_handler
+    def train(self, message: STTTrainingCommand) -> None:
+        for pack in message.packs:
+            self.expected_words[pack.context] = sorted({text for template in pack.templates for text in template_options(template)})
 
     @message_handler
     def request(self, message: IRecognitionRequest) -> None:
@@ -41,30 +48,37 @@ class StreamingSTTService(AvatarService):
         if self.requested is not None:
             request = self.requested
             self.requested = None
-        language = 'auto'
+        language, expected_words = 'auto', None
         if isinstance(request, FreeSpeechRecognitionRequest):
             language = request.language or self.state.language or 'auto'
+        if isinstance(request, TemplatesRecognitionRequest):
+            expected_words = self.expected_words.get(request.context, [])
         builder = Nemotron.new_task(id=event.file_id.split('.')[0] + '.nemotron-stream')
         several_languages = language == 'auto' and self.languages is not None
         if several_languages:
-            task = builder.transcribe_stream_languages(event.file_id, languages=list(self.languages), model=self.nemotron_model)
+            task = builder.transcribe_stream_languages(
+                event.file_id, languages=list(self.languages), model=self.nemotron_model, expected_words=expected_words)
         else:
-            task = builder.transcribe_stream(event.file_id, language=language, model=self.nemotron_model)
+            task = builder.transcribe_stream(
+                event.file_id, language=language, model=self.nemotron_model, expected_words=expected_words)
         try:
             result = self.client.run_synchronously(BrainBoxService.Command(task).as_reply_to(event), BrainBoxService.Confirmation)
             if result.result is None:
                 raise ValueError(f"Expected result, error\n{result.error}")
             content = (self.cache_folder / result.result).read_bytes()
+            events = self._read_events(content)
             if several_languages:
-                text = self.choose_text(self.read_finals_by_stream(content), self.languages, self.state.language)
-            else:
-                text = self.read_final_text(content)
+                chosen = self.choose_language(self.read_finals_by_stream(content), self.languages, self.state.language)
+                events = [e for e in events if e['stream'] == chosen]
         except Exception:
             # A cancelled recording is deleted while it is read, and the job fails: the request is still pending
             if self.requested is None and request is not self.default_request:
                 self.requested = request
             return NLUTextEvent(event.file_id, None, request, traceback.format_exc())
-        return NLUTextEvent(event.file_id, text, request)
+        found = None if expected_words is None else []
+        if len(events) > 0:  # otherwise nothing was heard in any of the languages
+            found = events[-1].get('found')  # the words are found when the recording ends, so they are in the last result
+        return NLUTextEvent(event.file_id, self._join_finals(events), request, found=found)
 
     @staticmethod
     def _read_events(content: bytes) -> list[dict]:
@@ -102,17 +116,21 @@ class StreamingSTTService(AvatarService):
 
     @staticmethod
     def choose_text(results: dict[str, tuple[str, float]], languages: tuple[str, ...], state_language: str | None = None) -> str:
+        """The text of the stream of `choose_language`"""
+        chosen = StreamingSTTService.choose_language(results, languages, state_language)
+        return results[chosen][0] if chosen is not None else ''
+
+    @staticmethod
+    def choose_language(results: dict[str, tuple[str, float]], languages: tuple[str, ...], state_language: str | None = None) -> str | None:
         """
-        Chooses the text of the most confident stream among the ones forced to `languages` that heard anything.
+        Chooses the most confident stream among the ones forced to `languages` that heard anything, None if there is none.
         A stream forced to a wrong language mostly gives nothing, or a transliteration that Nemotron is less confident in.
         Equal confidences (e.g. a decider that gives none) are decided by the state language, then by the order of `languages`.
         """
         candidates = [language for language in languages if results.get(language, ('', 0.0))[0] != '']
-        if len(candidates) == 0:
-            return ''
 
         def rank(language: str):
             in_state = state_language is not None and language.lower().startswith(state_language.lower())
             return results[language][1], in_state, -languages.index(language)
 
-        return results[max(candidates, key=rank)][0]
+        return max(candidates, key=rank, default=None)

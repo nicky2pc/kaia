@@ -9,9 +9,11 @@ from grammatron import Template, VariableDub, TimedeltaDub, OrdinalDub, OptionsD
 from avatar.daemon import (
     BrainBoxService, StreamingSTTService, WhisperKenLMSTTService, NLUService, NLUTextEvent, IntentsPack, State,
     SoundStreamingStartEvent, SoundEvent, RecognitionEvent, TemplatesRecognitionRequest, FreeSpeechRecognitionRequest,
-    MAIN_CONTEXT,
+    MAIN_CONTEXT, STTTrainingCommand,
 )
 from avatar.daemon.streaming_stt_service import IntentSource
+from avatar.daemon.streaming_stt_service.nlu_hypotheses import Commands
+from avatar.daemon.streaming_stt_service.nlu_slots import NO_INTENT
 from avatar.messaging import AvatarDaemon, AvatarClient
 
 
@@ -40,33 +42,43 @@ STREAMS = {
 }
 
 
+def _last_result(stream: str, expected_words: list[str] | None) -> dict:
+    result = dict(text='', is_final=True)
+    return result if expected_words is None else dict(result, found=[dict(word=word, stream=stream) for word in expected_words])
+
+
 class NemotronMock(ISelfManagingDecider):
     def __init__(self, folder):
         self.folder = folder
         self.languages = []
+        self.expected_words = []
 
     def get_name(self):
         return 'Nemotron'
 
-    def transcribe_stream(self, audio, language: str = 'auto', sample_rate: int = 16000, model: str | None = None):
+    def transcribe_stream(self, audio, language: str = 'auto', sample_rate: int = 16000, model: str | None = None,
+                          expected_words: list[str] | None = None):
         self.languages.append(language)
+        self.expected_words.append(expected_words)
         if audio not in TEXTS:
             raise ValueError("Upstream job aborted")
         text = TEXTS[audio]
-        lines = [dict(text=text[:3], is_final=False), dict(text=text, is_final=True)]
+        lines = [dict(text=text[:3], is_final=False), dict(text=text, is_final=True), _last_result('auto', expected_words)]
         name = audio + '.jsonl'
         (self.folder / name).write_text(''.join(json.dumps(line) + '\n' for line in lines))
         return name
 
-    def transcribe_stream_languages(self, audio, languages: list[str], sample_rate: int = 16000, model: str | None = None):
+    def transcribe_stream_languages(self, audio, languages: list[str], sample_rate: int = 16000, model: str | None = None,
+                                    expected_words: list[str] | None = None):
         self.languages.append(languages)
+        self.expected_words.append(expected_words)
         lines = []
         for stream in languages:
             text, confidence = STREAMS[audio][stream]
             final = dict(text=text, is_final=True, stream=stream)
             if confidence is not None:
                 final['confidence'] = confidence
-            lines += [dict(text=text[:3], is_final=False, stream=stream), final]
+            lines += [dict(text=text[:3], is_final=False, stream=stream), final, dict(_last_result(stream, expected_words), stream=stream)]
         name = audio + '.jsonl'
         (self.folder / name).write_text(''.join(json.dumps(line) + '\n' for line in lines))
         return name
@@ -88,9 +100,9 @@ class ChromaMock(ISelfManagingDecider):
     def get_name(self):
         return 'Chroma'
 
-    def find_neighbors(self, text: str, k: int = 5, collection_name: str | None = None) -> list[dict]:
-        # The closest neighbour is always from another context
-        return [dict(text='Yes', intent=YES.get_name(), distance=0.01), dict(text=text, intent=TIME.get_name(), distance=0.05)]
+    def classify(self, texts: list[str], collection_name: str | None = None, by_nearest: bool = False) -> list[dict[str, float]]:
+        # The most probable command is always from another context
+        return [{YES.get_name(): 0.9, TIME.get_name(): 0.5, NO_INTENT: -0.8} for _ in texts]
 
 
 class LlamaLoraServerMock(ISelfManagingDecider):
@@ -99,13 +111,6 @@ class LlamaLoraServerMock(ISelfManagingDecider):
 
     def completion(self, task_name: str, prompt: str, max_tokens: int = 32):
         return f'\nintent: {YES.get_name()}'
-
-
-def _result(text, intent, slots=None, distance=0.05):
-    result = [dict(tags=dict(kind='neighbors'), result=[dict(text=text, intent=intent, distance=distance)])]
-    if slots is not None:
-        result.append(dict(tags=dict(kind='slots'), result=slots))
-    return result
 
 
 class TranscriptionTestCase(TestCase):
@@ -141,6 +146,25 @@ class TranscriptionTestCase(TestCase):
         self.assertEqual(TemplatesRecognitionRequest(), result.request)
         self.assertEqual(['auto'], self.nemotron.languages)
 
+    def test_nemotron_looks_for_the_options_of_the_templates(self):
+        training = STTTrainingCommand([
+            IntentsPack(MAIN_CONTEXT, (DATE, CHARACTER, SET_TIMER)), IntentsPack('Confirmation', (YES,)),
+        ])
+        for languages, stream in ((None, 'auto'), (('en', 'ru'), 'en')):
+            for request, expected in (
+                    (TemplatesRecognitionRequest(), ['Forest', 'Ocean', 'Today', 'Tomorrow']),
+                    (TemplatesRecognitionRequest('Confirmation'), []),
+                    (FreeSpeechRecognitionRequest(), None),
+            ):
+                with self.subTest(languages=languages, request=request):
+                    service = StreamingSTTService(State(), self.folder, languages=languages)
+                    result = self.run_service(service, training, request, SoundStreamingStartEvent('time.wav'))
+                    self.assertEqual(expected, self.nemotron.expected_words[-1])
+                    if expected is not None:
+                        self.assertEqual([dict(word=word, stream=stream) for word in expected], result.found)
+                    else:
+                        self.assertIsNone(result.found)
+
     def test_nemotron_error_restores_the_request(self):
         request = FreeSpeechRecognitionRequest()
         result = self.run_service(StreamingSTTService(State(), self.folder), request, SoundStreamingStartEvent('cancelled.wav'))
@@ -161,7 +185,8 @@ class TranscriptionTestCase(TestCase):
         self.assertEqual('Включи свет', self.run_languages('light.wav').text)
 
     def test_nemotron_languages_nothing_heard(self):
-        self.assertEqual('', self.run_languages('night.wav').text)
+        result = self.run_languages('night.wav')
+        self.assertEqual(('', []), (result.text, result.found))
 
     def test_nemotron_languages_without_confidence(self):
         self.assertEqual('yeah', self.run_languages('da.wav').text)
@@ -252,14 +277,15 @@ class PipelineTestCase(TestCase):
 
 class NluResultsTestCase(TestCase):
     def setUp(self):
-        self.templates = {t.get_name(): t for t in (SET_TIMER, CANCEL_TIMER, DATE, CHARACTER, TIME)}
+        self.commands = Commands((SET_TIMER, CANCEL_TIMER, DATE, CHARACTER, TIME))
         self.with_slots = NLUService(slots_adapter='nlu-slots')
         self.without_slots = NLUService()
         self.agreement = NLUService(slots_adapter='nlu-slots', intent_source=IntentSource.AGREEMENT)
         self.lora = NLUService(slots_adapter='nlu-slots', intent_source=IntentSource.LORA)
 
-    def recognize(self, service, text, intent, slots=None, distance=0.05):
-        return service.parse_nlu_results(self.templates, _result(text, intent.get_name(), slots, distance))
+    def recognize(self, service, text, intent, slots=None, score=0.5):
+        answers = dict(intent=[{intent.get_name(): score, NO_INTENT: -0.8}], slots=slots)
+        return service.read_answers(self.commands, text, None, answers).utterance
 
     def label(self, template):
         return '.'.join(template.get_name().split('.')[-2:])
@@ -287,19 +313,19 @@ class NluResultsTestCase(TestCase):
     def test_chroma_ignores_the_intent_of_the_model(self):
         recognition = self.recognize(self.with_slots, 'Cancel the second timer', CANCEL_TIMER, f'\nintent: {self.label(TIME)}\nindex: 2')
         self.assertEqual({'index': 2}, recognition.value)
-        self.assertIsNone(self.recognize(self.with_slots, 'Cancel', CANCEL_TIMER, f'\nintent: {self.label(CANCEL_TIMER)}', distance=0.5))
+        self.assertIsNone(self.recognize(self.with_slots, 'Cancel', CANCEL_TIMER, f'\nintent: {self.label(CANCEL_TIMER)}', score=-0.5))
 
     def test_agreement_accepts_beyond_the_threshold(self):
         recognition = self.recognize(self.agreement, 'Cancel the second timer', CANCEL_TIMER,
-                                     f'\nintent: {self.label(CANCEL_TIMER)}\nindex: 2', distance=0.5)
+                                     f'\nintent: {self.label(CANCEL_TIMER)}\nindex: 2', score=-0.5)
         self.assertEqual({'index': 2}, recognition.value)
 
     def test_disagreement_rejects_below_the_threshold(self):
-        self.assertIsNone(self.recognize(self.agreement, 'What time is it', TIME, f'\nintent: {self.label(SET_TIMER)}', distance=0.01))
+        self.assertIsNone(self.recognize(self.agreement, 'What time is it', TIME, f'\nintent: {self.label(SET_TIMER)}', score=0.9))
 
     def test_lora_decides_without_chroma(self):
-        result = [dict(tags=dict(kind='slots'), result=f'\nintent: {self.label(CANCEL_TIMER)}\nindex: 2')]
-        recognition = self.lora.parse_nlu_results(self.templates, result)
+        answers = dict(slots=f'\nintent: {self.label(CANCEL_TIMER)}\nindex: 2')
+        recognition = self.lora.read_answers(self.commands, 'Cancel the second timer', None, answers).utterance
         self.assertEqual({'index': 2}, recognition.value)
         self.assertEqual(CANCEL_TIMER.get_name(), recognition.template.get_name())
 
@@ -313,3 +339,7 @@ class NluResultsTestCase(TestCase):
 
     def test_without_slots_model_variables_are_rejected(self):
         self.assertIsNone(self.recognize(self.without_slots, 'Cancel the timer', CANCEL_TIMER))
+
+    def test_failed_slots_model(self):
+        self.assertIsNone(self.recognize(self.with_slots, 'Cancel the timer', CANCEL_TIMER))
+        self.assertIsInstance(self.recognize(self.with_slots, 'What time is it', TIME), Utterance)
