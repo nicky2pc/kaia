@@ -14,13 +14,13 @@ from brainbox.deciders import WhisperKenLM, Nemotron, Chroma, LlamaLoraSFTTraine
 from grammatron import Template
 from chara.common import Chara
 from chara.nlu.ner_training import NerTrainingPipeline
-from chara.nlu.scripts import create_dataset, create_negatives, train_ultimate_nlu
+from chara.nlu.scripts import create_dataset, create_negatives, create_option_negatives, train_ultimate_nlu
 from chara.nlu.scripts.common import default_ultimate_nlu_folder
 
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--folder', default=str(default_ultimate_nlu_folder()),
-                    help='Folder with dataset.json and, optionally, negatives.txt, see chara/nlu/scripts')
+                    help='Folder with dataset.json, option-negatives.json and, optionally, negatives.txt, see chara/nlu/scripts')
 parser.add_argument('--generate', action='store_true',
                     help='Adds a new run of paraphrases and negatives to the folder before the training; needs the LLM in BrainBox (Ollama)')
 parser.add_argument('--model', default='mistral-small', help='The LLM that generates the dataset and the negatives')
@@ -81,6 +81,7 @@ if __name__ == '__main__':
         if args.generate:
             create_dataset(kaia_intent_templates(), args.model, folder=folder)
             create_negatives(args.model, folder=folder)
+            create_option_negatives(kaia_intent_templates(), args.model, folder=folder)
         # Restored from the cache while the dataset and the negatives are the same
         print(train_ultimate_nlu(folder))
 

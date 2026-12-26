@@ -4,7 +4,7 @@ from pathlib import Path
 from enum import Enum
 from types import SimpleNamespace
 from unittest import TestCase
-from grammatron import Template, OptionsDub
+from grammatron import Template, OptionsDub, CardinalDub, PluralAgreement
 from foundation_kaia.misc import Loc
 from chara.common import Chara, CaseCollection, CasePrioritization
 from chara.common.pipelines.case_prioritization import PrioritizationItem
@@ -51,6 +51,28 @@ class TextDatasetExportTestCase(TestCase):
         english = OptionsDub(Day)
         self.assertEqual({'Какое число сегодня?': english.to_str(Day.Today), 'Какое число завтра?': english.to_str(Day.Tomorrow)},
                          text_to_value)
+
+    def test_pattern_has_the_names_of_the_variables_instead_of_the_options(self):
+        person, minutes = OptionsDub(['Yuki', 'Sakura']).as_variable('person'), CardinalDub(5, 6).as_variable('minutes')
+        original = Template(f'Call {person} in {minutes} minutes', 'Call somebody').with_name('Intents.call')
+        cases = [
+            SimpleNamespace(original_template=original, resulting_template=Template(ru=text), target_language_code='ru')
+            for text in (f'Набери {person}, жду {minutes} минут', 'Позвони кому-нибудь')
+        ]
+        records = TextDatasetPipeline.export(cases, 20)
+
+        patterns = {r['text']: r.get('pattern') for r in records}
+        self.assertEqual({
+            **{f'Набери {name}, жду {number} минут': f'Набери {{person}}, жду {number} минут' for name in ('Yuki', 'Sakura') for number in ('пять', 'шесть')},
+            'Позвони кому-нибудь': 'Позвони кому-нибудь',
+        }, patterns)
+
+    def test_option_in_an_agreement_stays_in_the_pattern(self):
+        amount, fruit = CardinalDub(2, 3).as_variable('amount'), OptionsDub(['apple']).as_variable('fruit')
+        buy = Template(f'Buy {PluralAgreement(amount, fruit)}').with_name('Intents.buy')
+        records = TextDatasetPipeline.export([SimpleNamespace(original_template=buy, resulting_template=buy, target_language_code='en')], 5)
+        self.assertEqual({'Buy two apples', 'Buy three apples'}, {r['text'] for r in records})
+        self.assertTrue(all(r['pattern'] == r['text'] for r in records))
 
     def test_export_is_deterministic(self):
         template = Template(f"Call {OptionsDub(['Yuki', 'Sakura', 'Ren']).as_variable('person')}").with_name('Intents.call')
@@ -139,5 +161,5 @@ class TextDatasetPrioritizationTestCase(TestCase):
             # No BrainBox here: the pipeline would fail if it got to the paraphrasing
             path = create_dataset([CALL], folder=folder, languages=('en',), moods=('neutral',))
             records = json.loads(path.read_text())
-            self.assertEqual([dict(text='Call Yuki', intent='Intents.call', values=[], language='en')], records)
+            self.assertEqual([dict(text='Call Yuki', pattern='Call Yuki', intent='Intents.call', values=[], language='en')], records)
             self.assertEqual(2, len([run for run in (folder/'positives').iterdir() if run.is_dir()]))

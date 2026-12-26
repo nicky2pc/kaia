@@ -1,1 +1,1 @@
-from .pipeline import NluTrainingPipeline, NluTrainingReport, NluLanguageStats
+from .pipeline import NluTrainingPipeline, NluTrainingReport, NluLanguageStats, NluOptionStats

@@ -2,6 +2,7 @@ import random
 from chara.paraphrasing.common import Paraphrase, ParsedTemplate, generate_values_for_variables
 from dataclasses import dataclass
 from pathlib import Path
+from avatar.daemon.streaming_stt_service.nlu_slots import has_options
 from grammatron import Template, OptionsDub, VariableDub
 from chara.common import Chara, CaseCollection, CasePrioritization
 from chara.common.llm import BrainBoxLLMEngine, LLMSetup
@@ -68,7 +69,11 @@ class TextDatasetPipeline:
         result = []
         for case in cases:
             intent = case.original_template.get_name()
-            variables = ParsedTemplate.parse_single(case.resulting_template).variables
+            parsed = ParsedTemplate.parse_single(case.resulting_template)
+            variables = parsed.variables
+            # The same phrase with {the names of the variables} in the places of their options, see NluTrainingPipeline
+            names = [v.name for v in parsed.sequence.sequence if isinstance(v, VariableDub) and has_options(v)]
+            pattern = case.resulting_template.substitute(**{name: OptionsDub([f'{{{name}}}']) for name in names})
             # The values of the options are written as the original template has them, whatever the language of the text
             original_options = {
                 leaf.name: leaf.dub
@@ -93,8 +98,10 @@ class TextDatasetPipeline:
                         value=dub.to_str(value)
                     ))
 
+                text = case.resulting_template.utter(instance).to_str()
                 result.append(dict(
-                    text=case.resulting_template.utter(instance).to_str(),
+                    text=text,
+                    pattern=pattern.utter({**instance, **{name: f'{{{name}}}' for name in names}}).to_str() if len(names) > 0 else text,
                     intent=intent,
                     values=values_description,
                     language=case.target_language_code,

@@ -1,0 +1,29 @@
+{% if case.wish %}
+Write {{ case.n_phrases }} phrases in {{ case.language }} that a person says at home. Every phrase mentions `{{ case.variable }}`.
+
+{% if case.description %}`{{ case.variable }}` stands for: {{ case.description }}{% endif %}
+
+What the person wants: {{ case.wish }}.
+
+The person does NOT want any of these:
+{% for command in case.commands %}
+* {{ command }}
+{% endfor %}
+{% else %}
+A voice assistant has {{ 'these commands' if case.commands|length > 1 else 'this command' }}:
+{% for command in case.commands %}
+* {{ command }}
+{% endfor %}
+
+{% if case.description %}`{{ case.variable }}` stands for: {{ case.description }}{% endif %}
+
+Write {{ case.n_phrases }} phrases in {{ case.language }} with which a person tells the assistant NOT to do it. Every phrase says the command itself with a negation. For the command "Open {door}" these are "Don't open {door}", "No, do not open {door} now", "You don't have to open {door}", "I didn't ask you to open {door}".
+{% endif %}
+
+RULES:
+- {{ case.language }} only.
+- `{{ case.variable }}` must be in every phrase exactly once, written exactly like this, with the braces. Never write a real name or an example instead of it.
+- All phrases must be different. Half of them are very short (2-4 words), the others are longer.
+- No translations, comments or numbers.
+
+Write {{ case.n_phrases }} phrases as a bullet list.

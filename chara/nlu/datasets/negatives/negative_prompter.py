@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from pathlib import Path
 from chara.common.llm import ILLM, LLMRequest
-from .negative_case import NegativeCase
+from .negative_case import NegativeCase, OptionNegativeCase
 
 _LANGUAGE_NAMES = {
     'ru': 'Russian',
@@ -32,4 +32,15 @@ def create_negative_request(
             n_phrases=n_phrases,
         )
 
+    return source.default().template(path).derived_case(to_jinja_model).to_request()
+
+
+def create_option_negative_request(source: ILLM, n_phrases: int = 10) -> LLMRequest[OptionNegativeCase, str]:
+    def to_jinja_model(case: OptionNegativeCase) -> dict:
+        return dict(
+            variable=case.variable, description=case.description, commands=case.commands, wish=case.wish,
+            language=_LANGUAGE_NAMES.get(case.language, case.language), n_phrases=n_phrases,
+        )
+
+    path = Path(__file__).parent / 'option_negative_template.jinja'
     return source.default().template(path).derived_case(to_jinja_model).to_request()
