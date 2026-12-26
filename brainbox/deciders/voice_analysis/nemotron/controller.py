@@ -18,7 +18,8 @@ BUILD_NEMO_SPEECH = (
     'USER root',
     # The patches are applied in the order of their numbers:
     # 01: the RNNT decoder computes the entropy-based confidence of the tokens, words and utterances, otherwise always 1;
-    # 02: the RNNT decoder reranks the tokens with an optional token-level n-gram LM
+    # 02: the RNNT decoder reranks the tokens with an optional token-level n-gram LM;
+    # 03: the last result gives out the encoder frames of the whole audio, for the search of the expected words
     'COPY patches/ /tmp/nemo-patches/',
     f'RUN git clone https://github.com/NVIDIA/NeMo-Speech.cpp /tmp/nemo-src && '
     f'cd /tmp/nemo-src && git checkout {NEMO_SPEECH_COMMIT} && '
@@ -44,6 +45,9 @@ SAMPLES = (
     ('timer_de.wav', 'de-DE', 'de', 'stelle den timer auf fünf minuten'),
 )
 
+# One of them is said in each of the samples
+EXPECTED_WORDS = ['five minutes', 'nine minutes', 'fünf Minuten', 'neun Minuten', 'Lyudmila']
+
 CHUNK_SIZE = 7056
 
 
@@ -54,6 +58,11 @@ def _normalize(text: str) -> str:
 def _assert_text(tc, expected: str, actual: str):
     ratio = difflib.SequenceMatcher(None, expected, _normalize(actual)).ratio()
     tc.assertGreaterEqual(ratio, 0.85, f"expected '{expected}', got '{actual}'")
+
+
+def _assert_found(tc, expected: str, found: list[dict]):
+    tc.assertGreater(found[0]['confidence'], 0.5, str(found))
+    tc.assertIn(found[0]['word'].lower(), expected, str(found))
 
 
 def _parse_events(content: bytes) -> list[dict]:
@@ -127,6 +136,12 @@ class NemotronController(DockerMarshallingController[NemotronSettings]):
                     tc.assertTrue(result['language'].lower().startswith(language), str(result))
             yield SelfTestCase(Nemotron.new_task().transcribe(file, 'auto'), check_auto)
 
+            # The second model is only for whole recordings, and tells the language itself. It may write the numbers in digits
+            def check_offline_model(result, api, tc, expected=expected, check_offline=check_offline):
+                check_offline(result, api, tc)
+                _assert_found(tc, expected, result['found'])
+            yield SelfTestCase(Nemotron.new_task().transcribe(file, 'auto', NemotronModels.offline.value, EXPECTED_WORDS), check_offline_model)
+
             chunks = [data[i:i + CHUNK_SIZE] for i in range(0, len(data), CHUNK_SIZE)]
 
             def check_stream(result, api, tc, expected=expected):
@@ -136,7 +151,8 @@ class NemotronController(DockerMarshallingController[NemotronSettings]):
                 tc.assertFalse(any(e['is_final'] for e in events[:-1]))
                 _assert_text(tc, expected, events[-1]['text'])
                 tc.assertTrue(0 < events[-1]['confidence'] < 1, str(events[-1]))
-            yield SelfTestCase(Nemotron.new_task().transcribe_stream(chunks, locale), check_stream)
+                _assert_found(tc, expected, events[-1]['found'])
+            yield SelfTestCase(Nemotron.new_task().transcribe_stream(chunks, locale, expected_words=EXPECTED_WORDS), check_stream)
 
             def check_languages(result, api, tc, expected=expected, locale=locale):
                 events = _parse_events(api.cache.read_file(result).content)

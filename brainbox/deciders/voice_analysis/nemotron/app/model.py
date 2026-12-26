@@ -24,6 +24,19 @@ class NemotronInstaller(Installer[NemotronModelSpec]):
     def _model_path(self, model_spec: NemotronModelSpec):
         return self.resources_folder / 'models' / model_spec.filename
 
+    def is_model_installed(self, model: str) -> bool:
+        """The older GGUFs, without the tokenizer, do not count: they are replaced when the decider is installed again"""
+        if not super().is_model_installed(model):
+            return False
+        return self._has_tokenizer(self._model_path(self.get_model_spec(model)))
+
+    @staticmethod
+    def _has_tokenizer(path) -> bool:
+        if not path.is_file():
+            return False
+        with open(path, 'rb') as file:
+            return b'asr.tokenizer.spm_model' in file.read(1 << 24)  # the metadata is at the beginning of a GGUF
+
     def _execute_model_downloading(self, model: str, model_spec: NemotronModelSpec):
         if model_spec.lm_filename is not None and not (self.resources_folder / 'models' / model_spec.lm_filename).is_file():
             raise ValueError(f"Upload the LM {model_spec.lm_filename} into the models folder before installing {model}")
@@ -32,17 +45,28 @@ class NemotronInstaller(Installer[NemotronModelSpec]):
         if path.is_file():
             try:
                 self._verify(path, model_spec)
-                return
             except ValueError:
                 os.unlink(path)  # another file under the same name, e.g. an older revision of the model
                 if not model_spec.url:
                     raise
+            else:
+                return self._convert(path)
         download_file(model_spec.url, path)
         try:
             self._verify(path, model_spec)
         except Exception:
             os.unlink(path)
             raise
+        self._convert(path)
+
+    @staticmethod
+    def _convert(path):
+        """A GGUF for transcribe.cpp becomes one for NeMo-Speech.cpp, in its place"""
+        from transcribe_cpp import convert, is_for_transcribe_cpp
+        if is_for_transcribe_cpp(path):
+            converted = path.with_suffix('.converted')
+            convert(path, converted)
+            os.replace(converted, path)
 
     @staticmethod
     def _verify(path, model_spec: NemotronModelSpec):

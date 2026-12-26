@@ -1,3 +1,5 @@
 numpy
 gguf
 sentencepiece
+protobuf
+rapidfuzz

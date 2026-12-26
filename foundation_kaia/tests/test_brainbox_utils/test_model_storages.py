@@ -58,3 +58,11 @@ class MultiModelStorageTestCase(TestCase):
         storage = MultiModelStorage(installer, default_model='a')
         self.assertIs(storage.get_model_data(None), storage.get_model_data('a'))
         self.assertEqual(['a'], installer.loads)
+
+    def test_only_the_last_models_stay(self):
+        installer = CountingInstaller(installed=True)
+        storage = MultiModelStorage(installer, limit=2)
+        for model in ('a', 'b', 'c', 'b'):
+            storage.get_model_data(model)
+        self.assertEqual(['a', 'b', 'c'], installer.loads)
+        self.assertEqual(['b', 'c'], list(storage.models))

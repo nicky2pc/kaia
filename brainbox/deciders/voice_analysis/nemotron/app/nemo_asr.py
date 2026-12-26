@@ -1,8 +1,14 @@
 import ctypes
 import glob
 import os
+import traceback
+from concurrent.futures import ThreadPoolExecutor
 from ctypes import Structure, POINTER, byref, c_bool, c_char_p, c_double, c_float, c_int32, c_size_t, c_void_p
+from functools import cached_property
 import numpy as np
+from gguf_model import read_tokenizer, read_weights
+from transducer import Transducer
+from word_search import WordSearch
 
 
 class _BackendConfig(Structure):
@@ -124,6 +130,8 @@ def _load_library():
     lib.nemo_speech_asr_result_language_count.restype = c_size_t
     lib.nemo_speech_asr_result_language_code.argtypes = [p_result, c_size_t, c_size_t]
     lib.nemo_speech_asr_result_language_code.restype = c_char_p
+    lib.nemo_speech_asr_result_encoder_frames.argtypes = [p_result, POINTER(c_size_t)]
+    lib.nemo_speech_asr_result_encoder_frames.restype = POINTER(c_float)
     lib.nemo_speech_asr_result_destroy.argtypes = [p_result]
     return lib
 
@@ -169,6 +177,13 @@ def _read_result(result) -> dict:
     )
 
 
+def _read_encoder_frames(result) -> np.ndarray:
+    """The frames of the whole utterance in a row, see patches/03-encoder_frames.patch"""
+    size = c_size_t()
+    pointer = _get_lib().nemo_speech_asr_result_encoder_frames(result, byref(size))
+    return np.ctypeslib.as_array(pointer, (size.value,)).copy() if size.value > 0 else np.empty(0, np.float32)
+
+
 def _options(language: str, interim_results: bool) -> _RecognitionOptions:
     options = _get_lib().nemo_speech_asr_recognition_options_default()
     options.language_code = (language or 'auto').encode()
@@ -183,7 +198,8 @@ def _as_float_pointer(samples: np.ndarray):
 
 
 class NemoStream:
-    def __init__(self, recognizer: 'NemoRecognizer', language: str):
+    def __init__(self, recognizer: 'NemoRecognizer', language: str, expected_words: list[str] | None):
+        self._recognizer, self._expected_words = recognizer, expected_words
         self._options = _options(language, True)
         self._handle = c_void_p()
         _check(_get_lib().nemo_speech_asr_streaming_recognize(
@@ -205,7 +221,7 @@ class NemoStream:
             if not result:
                 return results
             try:
-                results.append(_read_result(result))
+                results.append(self._recognizer.read(result, self._expected_words))
             finally:
                 lib.nemo_speech_asr_result_destroy(result)
 
@@ -218,6 +234,7 @@ class NemoStream:
 class NemoRecognizer:
     def __init__(self, model_path: str, rnnt_right_context: int = 1, lm_path: str | None = None, lm_weight: float = 0.2):
         lib = _get_lib()
+        self.model_path = model_path
         backend = _BackendConfig(ctypes.sizeof(_BackendConfig), -1)
         model = _ModelConfig(ctypes.sizeof(_ModelConfig), model_path.encode(), None)
         streaming = _StreamingConfig(ctypes.sizeof(_StreamingConfig), 0.16, 1.92, 1.92, rnnt_right_context)
@@ -232,7 +249,33 @@ class NemoRecognizer:
         self._handle = c_void_p()
         _check(lib.nemo_speech_asr_create(byref(config), byref(self._handle)))
 
-    def recognize(self, samples: np.ndarray, sample_rate: int, language: str = 'auto') -> dict:
+    @cached_property
+    def word_search(self) -> WordSearch:
+        return WordSearch(read_tokenizer(self.model_path), Transducer(read_weights(self.model_path, 'decoder.', 'joint.')))
+
+    def read(self, result, expected_words: list[str] | None) -> dict:
+        """The result of the engine. The last one also has the expected words that are found in the audio"""
+        content = _read_result(result)
+        if expected_words is not None and content['is_final']:
+            content['found'] = self._find(result, expected_words) if expected_words else []
+        return content
+
+    def _find(self, result, expected_words: list[str]) -> list[dict]:
+        try:
+            return self.word_search.find(_read_encoder_frames(result), expected_words)
+        except Exception:  # the text is not lost because of it
+            traceback.print_exc()
+            return []
+
+    def recognize(self, samples: np.ndarray, sample_rate: int, language: str = 'auto', expected_words: list[str] | None = None) -> dict:
+        """
+        Runs in a thread that ends at once. The workers of the engine (OpenMP) live as long as the thread that called it,
+        and the server never ends the threads of its endpoints. With more workers than cores, all the streams take twice the time.
+        """
+        with ThreadPoolExecutor(1) as thread:
+            return thread.submit(self._recognize, samples, sample_rate, language, expected_words).result()
+
+    def _recognize(self, samples: np.ndarray, sample_rate: int, language: str, expected_words: list[str] | None) -> dict:
         lib = _get_lib()
         options = _options(language, False)
         keep, pointer = _as_float_pointer(samples)
@@ -240,12 +283,12 @@ class NemoRecognizer:
         _check(lib.nemo_speech_asr_recognize_f32(
             self._handle, byref(options), pointer, len(keep), sample_rate, byref(result)))
         try:
-            return _read_result(result)
+            return self.read(result, expected_words)
         finally:
             lib.nemo_speech_asr_result_destroy(result)
 
-    def open_stream(self, language: str = 'auto') -> NemoStream:
-        return NemoStream(self, language)
+    def open_stream(self, language: str = 'auto', expected_words: list[str] | None = None) -> NemoStream:
+        return NemoStream(self, language, expected_words)
 
     def close(self):
         if self._handle:

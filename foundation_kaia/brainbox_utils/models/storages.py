@@ -12,8 +12,10 @@ class IModelStorage(ABC, Generic[TModelSpec]):
 
 
 class MultiModelStorage(IModelStorage[TModelSpec], Generic[TModelSpec]):
-    def __init__(self, installer: Installer[TModelSpec], default_model: str|None = None):
+    def __init__(self, installer: Installer[TModelSpec], default_model: str|None = None, limit: int|None = None):
+        """With `limit`, only so many models stay in memory: the ones that were loaded last"""
         self.installer = installer
+        self.limit = limit
         self.models: dict[str, LoadedModel[TModelSpec]] = {}
         self.default_model = default_model
         if self.default_model is not None and self.installer.is_installed() and self.installer.is_model_installed(default_model):
@@ -23,6 +25,8 @@ class MultiModelStorage(IModelStorage[TModelSpec], Generic[TModelSpec]):
         if model is None:
             model = self.default_model
         if model not in self.models:
+            if len(self.models) == self.limit:
+                del self.models[next(iter(self.models))]
             self.models[model] = self.installer.load_model(model)
         return self.models[model]
 
