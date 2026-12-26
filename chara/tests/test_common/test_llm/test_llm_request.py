@@ -280,6 +280,9 @@ class ApplicationTestCase(unittest.TestCase):
         self.assertIsNone(request.execute(case))
         self.assertEqual(['a', 'b'], case.items)
 
+    def test_divider_takes_the_first_line_with_a_space_before_it(self):
+        self.assertEqual(['a', 'b'], BulletPointDivider()(' - a\n- b\n'))
+
     def test_several_assignments_are_allowed(self):
         request = (setup('x').default().custom_prompt(lambda case: 'P')
                    .assign('result').assign('other').to_request())

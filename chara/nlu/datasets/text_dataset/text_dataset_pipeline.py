@@ -1,5 +1,7 @@
 import random
+import re
 from chara.paraphrasing.common import Paraphrase, ParsedTemplate, generate_values_for_variables
+from chara.paraphrasing.common.template_paraphrasing.parsed_template import EXAMPLES_PER_FRAGMENT
 from dataclasses import dataclass
 from pathlib import Path
 from avatar.daemon.streaming_stt_service.nlu_slots import has_options
@@ -29,6 +31,16 @@ class TextDatasetCase(Paraphrase.Case):
             self.target_language_code,
             self.mood,
         )
+
+    def restore_template(self, option: str) -> Template:
+        """LLMs translate the name of the variable, "{Zimmer}", or write an example from the prompt, "Call Naruto". If there is only one, it is clear which"""
+        fragments = self.parsed_template.fragments
+        if len(fragments) == 1 and isinstance(fragments[0].dub, VariableDub):
+            variable = fragments[0]
+            examples = '|'.join(re.escape(example) for example in variable.examples[:EXAMPLES_PER_FRAGMENT])
+            written = r'\{+[^{}]*\}+' if '{' in option else rf'(?<![\w-])({examples})(?![\w-])'
+            option = re.sub(written, variable.name, option)
+        return super().restore_template(option)
 
 
 class TextDatasetPipeline:

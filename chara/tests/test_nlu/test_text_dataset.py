@@ -4,7 +4,11 @@ from pathlib import Path
 from enum import Enum
 from types import SimpleNamespace
 from unittest import TestCase
+from brainbox import BrainBox
+from brainbox.deciders import Ollama
+from brainbox.framework import ISelfManagingDecider
 from grammatron import Template, OptionsDub, CardinalDub, PluralAgreement
+from foundation_kaia.marshalling import FileLike
 from foundation_kaia.misc import Loc
 from chara.common import Chara, CaseCollection, CasePrioritization
 from chara.common.pipelines.case_prioritization import PrioritizationItem
@@ -125,6 +129,57 @@ def _write_finished_run(run: Path, cases: list[TextDatasetCase]):
 
 CALL = Template("Call Yuki").with_name('Intents.call')
 STOP = Template("Stop").with_name('Intents.stop')
+
+
+class OllamaMock(ISelfManagingDecider):
+    def __init__(self, phrases: tuple[str, ...]):
+        self.phrases = phrases
+
+    def get_name(self):
+        return 'Ollama'
+
+    def question(self, prompt: str, system_prompt: str | None = None, options: Ollama.Options | None = None, image: FileLike | None = None) -> str:
+        return '\n'.join(f'- {phrase}' for phrase in self.phrases)
+
+
+class TextDatasetRestorationTestCase(TestCase):
+    NAMES = 'Naruto', 'Sakura', 'Yuki'
+    PERSON, ROOM = OptionsDub(NAMES).as_variable('person'), OptionsDub(['kitchen']).as_variable('room')
+
+    def create(self, template: str, *phrases: str) -> list[str]:
+        """The patterns of the phrases of the LLM that got into the dataset"""
+        random.seed(0)  # all the names are among the examples, the first two are in the prompt
+        with Loc.create_test_folder() as folder, BrainBox.Api.serverless_test([OllamaMock(phrases)]) as api:
+            Chara.Apis.brainbox_api = api
+            path = create_dataset([Template(template).with_name('Intents.test')], 'mock', 1, folder, ('en',), ('neutral',))
+            return [record['pattern'] for record in json.loads(path.read_text())]
+
+    def test_only_variable_is_restored(self):
+        patterns = self.create(f'Call {self.PERSON}', 'Phone {person}', 'Phone {Name}', 'Phone {{person}}', *(f'Ring {name}' for name in self.NAMES))
+        self.assertEqual(['Phone {person}'] * 3 + ['Ring {person}'] * 2, patterns)
+
+    def test_right_phrases_stay(self):
+        phrases = [f'Not {name}, call {{person}}' for name in self.NAMES]
+        self.assertEqual(phrases, self.create(f'Call {self.PERSON}', *phrases))
+
+    def test_unclear_phrases_are_dropped(self):
+        not_names = [text.format(name) for name in self.NAMES for text in ('Ring {}s', 'Ring X-{}', 'Ring {}-X')]
+        for template, right, *unclear in (
+            (f'Call {self.PERSON}', 'Phone {person}', 'Ring them up', '{Person}, {name}', *not_names),
+            (f'Call {self.PERSON} to the {self.ROOM}', '{person}, go to the {room}', 'Go to the {room}, {Person}', 'Go to the kitchen, {person}'),
+        ):
+            with self.subTest(right):
+                self.assertEqual([right], self.create(template, right, *unclear))
+
+    def test_agreement_is_not_restored(self):
+        minutes = PluralAgreement(CardinalDub(2, 2).as_variable('minutes'), 'minute')
+        patterns = self.create(f'Wake me in {minutes}', 'Get me up in {minutes+minute}', 'Get me up in {minutes} minutes')
+        self.assertEqual(['Get me up in two minutes'], patterns)
+
+    def test_replies_of_the_assistant_are_not_changed(self):
+        case = Paraphrase([Paraphrase.Case(Template(f'I called {self.PERSON}').with_name('Replies.test'), 'en')]).prepare().cases[0]
+        with self.assertRaises(ValueError):
+            case.restore_template('I rang up {Person}')
 
 
 class TextDatasetPrioritizationTestCase(TestCase):

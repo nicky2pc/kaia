@@ -14,6 +14,9 @@ class ParaphraseCase(ICase):
     def prepare(self):
         pass
 
+    def restore_template(self, option: str) -> Template:
+        return self.parsed_template.restore_template(option, self.target_language_code)
+
 class TemplateParaphrase:
     Case = ParaphraseCase
 
@@ -33,7 +36,7 @@ class TemplateParaphrase:
                             .to_request())
 
         def _merge(self, case: ParaphraseCase, option: str) -> Template:
-            return case.parsed_template.restore_template(option, case.target_language_code)
+            return case.restore_template(option)
 
         def __call__(self, cases: CaseCollection[ParaphraseCase]) -> CaseCollection[ParaphraseCase]:
             # One phase, not two: Chara.call caches the raw answers inside the pipeline,
