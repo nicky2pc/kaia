@@ -54,6 +54,22 @@ class ChromaController(DockerMarshallingController[ChromaSettings]):
             Chroma.new_task().find_neighbors('please set a timer for 5 minutes', k=1),
             lambda result, api, tc: tc.assertEqual('set_timer', result[0]['intent']),
         )
+        # A new training of the collection is a new training of the classifier
+        for known in ([*utterances[:2], {'text': 'my old timer is broken', 'intent': 'none', 'language': 'en'}], utterances):
+            yield SelfTestCase(Chroma.new_task().train(known), None)
+            yield SelfTestCase(
+                Chroma.new_task().classify(['would you set the timer for 7 minutes', 'cancel my timer']),
+                lambda result, api, tc, known=known: tc.assertEqual(
+                    [('set_timer', {u['intent'] for u in known}), ('cancel_timer', {u['intent'] for u in known})],
+                    [(max(scores, key=scores.get), set(scores)) for scores in result],
+                ),
+            )
+        yield SelfTestCase(
+            Chroma.new_task().classify([utterances[0]['text'], 'nothing similar'], by_nearest=True),
+            lambda result, api, tc: tc.assertTrue(
+                result[0]['set_timer'] > 0.999 and max(result[0]['cancel_timer'], *result[1].values()) < 0.5, str(result)
+            ),
+        )
         yield SelfTestCase(
             Chroma.new_task().export_collection(),
             lambda result, api, tc: tc.assertEqual([u['text'] for u in utterances], [r['text'] for r in result]),

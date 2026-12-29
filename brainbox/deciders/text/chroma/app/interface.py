@@ -21,5 +21,14 @@ class IChroma:
         ...
 
     @brainbox_endpoint
+    def classify(self, texts: list[str], collection_name: str|None = None, by_nearest: bool = False) -> list[dict[str, float]]:
+        """The score of each intent of the collection for each text: above 0 if the text is rather of this intent than of the others.
+        The utterances that are not commands must have the intent `none`, see IntentClassifier.
+
+        With `by_nearest`, one very similar utterance is also enough for a high score. It is for a collection where every utterance is
+        a wording of its own: "give me the recipe for dish" may be the only one of its intent with the word "recipe"."""
+        ...
+
+    @brainbox_endpoint
     def get_vector(self, text: str) -> list[float]:
         ...
