@@ -79,12 +79,16 @@ Perfect results in terms of quality and stability.
 * [Resemblyzer](https://github.com/resemble-ai/Resemblyzer) does speaker identification.
 * [Vosk](https://alphacephei.com/vosk/) - can be faster than Whisper,
 also the results have more direct connection to the audio, e.g. each word is located to timestamps.
+* [GigaAM](https://github.com/salute-developers/GigaAM) - short commands in English, German, Russian and 18 other languages, on CPU.
+It also finds the expected names in the sound, when they are recognized with mistakes.
 
 ### LLM and text processing
 
 * [Ollama](https://ollama.com/), a de-facto standard for LLM management, is supported.
 * [EspeakPhonemizer](https://pypi.org/project/espeak-phonemizer/) converts text to phonemes for many languages.
 Mainly here because of how troublesome it is to install it on Windows.
+* [Decima](https://huggingface.co/amyrmahdy/decima-base) answers a question about a text in any language by choosing one of the
+given answers, on CPU.
 
 ### Image generation and processing
 * [YOLO](https://docs.ultralytics.com/) is used for fast object detection with neural netowrks.

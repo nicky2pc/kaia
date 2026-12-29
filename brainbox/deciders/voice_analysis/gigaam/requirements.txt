@@ -1,0 +1,7 @@
+num2words
+numpy
+onnx
+onnxruntime
+rapidfuzz
+sentencepiece
+soundfile

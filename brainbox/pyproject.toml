@@ -38,6 +38,7 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
+test = ["num2words", "rapidfuzz"]
 dev = [
     "tox",
     "tox-conda",

@@ -1,4 +1,5 @@
 from .installer import Installer, TModelSpec
+from .files_installer import FilesInstaller, ModelFile
 from .model_downloading_support import IModelInstallingSupport, ModelInstallingSupport
 from .installing_support import InstallingSupport, IInstallingSupport
 from .model_loading_support import ModelLoadingSupport, IModelLoadingSupport
