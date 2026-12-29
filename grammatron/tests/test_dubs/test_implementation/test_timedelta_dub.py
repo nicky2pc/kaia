@@ -45,3 +45,9 @@ class TimeDeltaTestCase(TestCase):
             ]
         )
 
+    def test_random_values(self):
+        dub = TimedeltaDub(True, True, False)
+        said = [dub.to_str(value) for value in dub.generate_random_values(100)]
+        self.assertFalse(any('second' in text for text in said))
+        for expected in ({'hour'}, {'minute'}, {'hour', 'minute'}):
+            self.assertTrue(any({unit for unit in ('hour', 'minute') if unit in text} == expected for text in said), expected)

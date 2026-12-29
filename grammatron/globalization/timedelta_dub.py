@@ -82,9 +82,12 @@ class TimedeltaDub(LanguageDispatchDub):
     _TYPICAL_HOURS = [1, 2, 3, 5, 8, 12, 24]
 
     def generate_random_values(self, n: int) -> list[timedelta]:
-        add_seconds, add_minutes, add_hours = self.adds
+        units = [i for i, add in enumerate(self.adds) if add]
         values = []
         for _ in range(n):
+            # "Ten minutes" is said more often than "two hours, ten minutes and five seconds"
+            said = random.sample(units, random.randint(1, len(units)))
+            add_seconds, add_minutes, add_hours = (i in said for i in range(3))
             kwargs = {}
             if add_hours:
                 kwargs['hours'] = random.choice(TimedeltaDub._TYPICAL_HOURS)

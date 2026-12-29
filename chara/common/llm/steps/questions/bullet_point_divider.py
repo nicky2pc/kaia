@@ -12,17 +12,19 @@ class BulletPointDivider:
         self.exclude_symbols = exclude_symbols
 
     def clean_option(self, s: str):
-        while s[0] in self.exclude_symbols:
+        while s[:1] in self.exclude_symbols:
             s = s[1:]
-        while s[-1] in self.exclude_symbols:
+        while s[-1:] in self.exclude_symbols:
             s = s[:-1]
         return s
 
     def __call__(self, text: str) -> list[str]:
         result = []
-        for line in text.split('\n'):
+        for line in text.strip().split('\n'):  # some models put a space before the first line
             for prefix in self.prefixes:
                 if line.startswith(prefix):
-                    result.append(self.clean_option(line[len(prefix):]))
+                    option = self.clean_option(line[len(prefix):])
+                    if option.strip() != '':
+                        result.append(option)
                     break
         return result

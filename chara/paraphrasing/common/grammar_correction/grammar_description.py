@@ -42,7 +42,7 @@ class GrammarRuleDescription:
                         'casus',
                         'Kasus',
                         {
-                            "Nominative": DeCasus.NOMINATIV,
+                            "Nominativ": DeCasus.NOMINATIV,
                             "Genitiv": DeCasus.GENITIV,
                             "Dativ": DeCasus.DATIV,
                             "Akkusativ": DeCasus.AKKUSATIV,

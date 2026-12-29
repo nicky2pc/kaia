@@ -22,3 +22,12 @@ class GrammarCorrectionPromptTestCase(TestCase):
         template = Template(de=f"Ich gehe in {OptionsDub(['bathroom', 'living room']).as_variable('room')}")
         prompt = self._get_prompt(self._make_case(template))
         self.assertIn('Deutschlehrer', prompt)
+
+    def test_answers_that_the_german_prompt_offers_are_accepted(self):
+        case = self._make_case(Template(de=f"Ich gehe in {OptionsDub(['Küche']).as_variable('room')}"))
+        prompt = self._get_prompt(case)
+        for casus in ('Nominativ', 'Genitiv', 'Dativ', 'Akkusativ'):
+            for article in ('kein', 'unbestimmter', 'bestimmter'):
+                self.assertIn(f'{casus} (', prompt)
+                self.assertIn(f'`{article}`', prompt)
+                case.grammar_model.apply({'grammar': {'{room}': {'Kasus': casus, 'Artikeltyp': article}}})
