@@ -1,7 +1,10 @@
 import json
 import tempfile
+import time
 import wave
+from contextlib import redirect_stdout
 from datetime import datetime, timedelta
+from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import TestCase
@@ -11,14 +14,16 @@ from brainbox.deciders import Collector
 from grammatron import Utterance
 from avatar.daemon import (
     BrainBoxService, ChatCommand, InitializationEvent, TextEvent, NLUTextEvent, RecognitionEvent, STTTrainingCommand,
-    TemplatesRecognitionRequest, State, SoundEvent, StreamingSTTService, WhisperKenLMSTTService, IntentsPack, MAIN_CONTEXT,
+    TemplatesRecognitionRequest, State, SoundEvent, StreamingSTTService, WhisperKenLMSTTService, GigaAMSTTService,
+    IntentsPack, MAIN_CONTEXT,
 )
 from avatar.daemon.common import TickEvent, SoundStreamingStartEvent, SoundStreamingEndEvent
+from avatar.daemon.streaming_stt_service.nlu_text_event import HeardOption, HeardText
 from avatar.messaging import AvatarDaemon, AvatarClient
 from avatar.messaging.processing.filters import IProcessingFilter, ExceptionFilter, MaxTimeFilter
 from chara.nlu.testbed import (
     TestbedIntents, TestbedService, TestbedChatService, ReportingNLUService, NLUReportEvent,
-    SilenceSkippingWhisperKenLMSTTService, loudest_window_level, TestbedDaemonSettings, Stt, NLULatency,
+    SilenceSkippingWhisperKenLMSTTService, loudest_window_level, TestbedDaemonSettings, Stt, NLULatency, evaluate_on_recordings,
 )
 
 CALL = TestbedIntents.call
@@ -37,9 +42,16 @@ class ChromaMock(ISelfManagingDecider):
     def get_name(self):
         return 'Chroma'
 
-    def find_neighbors(self, text: str, k: int = 5, collection_name: str | None = None) -> list[dict]:
-        return [dict(text='Call Naruto', intent=CALL.get_name(), distance=0.05),
-                dict(text="What's the weather like?", intent=WEATHER.get_name(), distance=0.4)]
+    def classify(self, texts: list[str], collection_name: str | None = None, by_nearest: bool = False) -> list[dict[str, float]]:
+        return [{CALL.get_name(): 0.8 if text.startswith('Call') else -0.8, WEATHER.get_name(): -0.8, 'none': -0.8} for text in texts]
+
+
+class DecimaMock(ISelfManagingDecider):
+    def get_name(self):
+        return 'Decima'
+
+    def decide(self, text: str, question: str, answers: list[str]) -> dict[str, float]:
+        return {answer: 0.9 if answer == 'yes' else 0.1 for answer in answers}
 
 
 class LlamaLoraServerMock(ISelfManagingDecider):
@@ -48,6 +60,21 @@ class LlamaLoraServerMock(ISelfManagingDecider):
 
     def completion(self, task_name: str, prompt: str, max_tokens: int = 32):
         return f'\nintent: {_label(CALL)}\nperson: Naruto'
+
+
+class GigaAMMock(ISelfManagingDecider):
+    """The recordings of the test are their texts"""
+    def get_name(self):
+        return 'GigaAM'
+
+    def transcribe(self, file, languages: list[str] | None = None, expected_words: list[str] | None = None,
+                   expected_phrases: dict[str, list[str]] | None = None, model: str | None = None) -> list[dict]:
+        text = self.api.cache.read(file).decode()
+        if text == 'broken':
+            raise ValueError('This is not a recording')
+        if text == 'Nice weather':
+            time.sleep(1.1)  # a real one may take even longer
+        return [dict(text=text, languages=languages, probability=1, found=None)]
 
 
 class ReportInChatFilter(IProcessingFilter):
@@ -59,11 +86,11 @@ class ReportInChatFilter(IProcessingFilter):
 class TestbedTestCase(TestCase):
     def run_testbed(self, stop, *messages):
         """Runs until a message of type `stop`, until the filter `stop` fires, or until the queue is empty if it is None"""
-        with BrainBox.Api.serverless_test([ChromaMock(), LlamaLoraServerMock(), Collector()]) as api:
+        with BrainBox.Api.serverless_test([ChromaMock(), DecimaMock(), LlamaLoraServerMock(), Collector()]) as api:
             proc = AvatarDaemon(AvatarClient.default(), timeout_in_pull_in_seconds=0)
             proc.rules.bind(TestbedService(TestbedIntents.get_templates()))
             proc.rules.bind(TestbedChatService())
-            proc.rules.bind(ReportingNLUService(slots_adapter='nlu-slots', brainbox_api=api))
+            proc.rules.bind(ReportingNLUService(slots_adapter='nlu-slots', double_check=True, brainbox_api=api))
             proc.rules.bind(BrainBoxService(api))
             if stop is None:
                 return proc.debug_and_stop_by_empty_queue(InitializationEvent(), *messages).messages
@@ -77,11 +104,13 @@ class TestbedTestCase(TestCase):
         self.assertEqual(len(TestbedIntents.get_templates()), len(templates))
 
     def test_typed_text_is_reported(self):
-        messages = self.run_testbed(NLUReportEvent, TextEvent('Call Naruto'))
+        messages = self.run_testbed(NLUReportEvent, TextEvent('Call the ninja'))
         report = _last(messages, NLUReportEvent)
-        self.assertEqual('Call Naruto', report.text)
-        self.assertEqual(2, len(report.neighbors))
-        self.assertEqual(f'\nintent: {_label(CALL)}\nperson: Naruto', report.slots)
+        self.assertEqual('Call the ninja', report.text)
+        self.assertIsNone(report.hearings)
+        self.assertEqual({f'{_label(CALL)} (no option of the list)', _label(WEATHER), 'none'}, {name for name, _ in report.commands})
+        self.assertEqual([(f'{_label(CALL)} (no option of the list)', 0.9)], report.double_check)
+        self.assertEqual({'Call the ninja': f'\nintent: {_label(CALL)}\nperson: Naruto'}, report.slots)
         self.assertIsInstance(report.recognition, Utterance)
         self.assertEqual({'person': 'Naruto'}, report.recognition.value)
         self.assertEqual(report.file_id, _last(messages, RecognitionEvent).file_id)
@@ -107,43 +136,104 @@ class TestbedTestCase(TestCase):
         self.assertLessEqual(latency.recording_started, latency.recording_finished)
         self.assertLessEqual(latency.recording_finished, latency.stt_finished)
         self.assertLessEqual(latency.stt_finished, latency.chroma_finished)
-        self.assertLessEqual(latency.stt_finished, latency.ner_finished)
-        self.assertLessEqual(max(latency.chroma_finished, latency.ner_finished), latency.emitted)
+        self.assertLessEqual(latency.chroma_finished, latency.decima_finished)
+        self.assertLessEqual(latency.decima_finished, latency.ner_finished)
+        self.assertLessEqual(latency.ner_finished, latency.emitted)
+
+    def test_everything_heard_is_reported(self):
+        found = HeardOption('Todoroki', None, 0.99, 'Call', 'Todoraki', '')
+        hearings = [
+            HeardText('Кол Тодораки', 0.6, ['ru'], []),
+            HeardText('Call Todoraki', 0.4, ['en', 'de'], [found]),
+        ]
+        messages = self.run_testbed(
+            NLUReportEvent,
+            STTTrainingCommand([IntentsPack(MAIN_CONTEXT, tuple(TestbedIntents.get_templates()))]),
+            NLUTextEvent('recording.wav', 'Кол Тодораки', TemplatesRecognitionRequest(), hearings=hearings),
+        )
+        report = _last(messages, NLUReportEvent)
+        self.assertEqual({'person': 'Todoroki'}, report.recognition.value)
+        self.assertEqual('Call Todoraki', report.text)  # not the most probable text, but the one that is the command
+        self.assertEqual((hearings, {}), (report.hearings, report.slots))
+        self.assertEqual(f'{_label(CALL)} person=Todoroki', report.commands[0][0])
+        self.assertIsNone(report.latency.ner_finished)
 
     def test_recognized_speech_is_not_sent_again(self):
         messages = self.run_testbed(None, TextEvent('Call Naruto', file_id='recording.wav'))
         self.assertFalse(any(isinstance(m, NLUTextEvent) for m in messages))
 
 
+class EvaluationTestCase(TestCase):
+    def test_own_recordings(self):
+        call = dict(intent=_label(CALL), values=dict(person='Naruto'))
+        recordings = [
+            dict(file='Call Naruto.wav', language='en', **call),
+            dict(file='Call Kagami.wav', language='en', **call),
+            dict(file='Nice weather.wav', language='en', intent='none'),
+            dict(file='Schönes Wetter.wav', language='de', **call),
+        ]
+        output, gigaam = StringIO(), GigaAMMock()
+        with (
+            tempfile.TemporaryDirectory() as folder, redirect_stdout(output),
+            BrainBox.Api.serverless_test([gigaam, ChromaMock(), DecimaMock(), LlamaLoraServerMock(), Collector()]) as api,
+        ):
+            gigaam.api = api
+            for recording in recordings:
+                (Path(folder)/recording['file']).write_text(Path(recording['file']).stem)
+            (Path(folder)/'recordings.json').write_text(json.dumps(recordings), encoding='utf-8')
+            for _ in range(2):  # BrainBox remembers the jobs of the first time
+                results = evaluate_on_recordings(api, TestbedIntents.get_templates(), Path(folder))
+                self.assertEqual([True, False, True, False], [result['is_right'] for result in results])
+            (Path(folder)/'recordings.json').write_text(json.dumps([dict(file='broken.wav', language='en', intent='none')]))
+            (Path(folder)/'broken.wav').write_bytes(b'broken')
+            with self.assertRaisesRegex(ValueError, 'broken.wav is not recognized'):
+                evaluate_on_recordings(api, TestbedIntents.get_templates(), Path(folder))
+        self.assertTrue(output.getvalue().startswith("Call Kagami.wav: expected TestbedIntents.call {'person': 'Naruto'}\ntext: Call Kagami\n"))
+        self.assertTrue(output.getvalue().endswith('de: 0 of 1 are right\nen: 2 of 3 are right\n'))
+
+
 class NLUReportTestCase(TestCase):
     def test_to_str(self):
+        found = [
+            HeardOption('Naruto', None, 0.934, 'Coal', 'Narota', ''),
+            HeardOption('Naruto', 'Call *', 0.9, 'Coal', 'Narota', ''),
+            HeardOption(None, 'Good night', 0.01, '', 'Coal Narota', ''),
+        ]
         report = NLUReportEvent(
-            'file', 'Call Naruto',
-            [dict(text='Call Naruto', intent=CALL.get_name(), distance=0.05)],
-            '\nintent: TestbedIntents.call\nperson: Naruto',
+            'file', 'Coal Narota',
+            [HeardText('Coal Narota', 0.957, ['en', 'de'], found), HeardText('Кол Нарота', 0.043, ['ru'])],
+            [('TestbedIntents.call person=Naruto', 0.912), ('none', 0.01)],
+            {'Coal Narota': '\nintent: TestbedIntents.call\nperson: Narota'},
             CALL.utter(dict(person='Naruto')),
+            double_check=[('TestbedIntents.call person=Naruto', 0.973)],
         )
         self.assertEqual(
-            'text: Call Naruto\n'
-            'neighbors:\n'
-            '  0.050 TestbedIntents.call: Call Naruto\n'
-            'slots: intent: TestbedIntents.call | person: Naruto\n'
+            "text: Coal Narota\n"
+            "heard: 0.96 'Coal Narota' (en, de)\n"
+            "  0.93 'Naruto' instead of 'Narota'\n"
+            "  0.90 'Call Naruto' instead of 'Coal Narota'\n"
+            "  0.01 'Good night' instead of 'Coal Narota'\n"
+            "heard: 0.04 'Кол Нарота' (ru)\n"
+            "commands: 0.91 TestbedIntents.call person=Naruto | 0.01 none\n"
+            "double check: 0.97 TestbedIntents.call person=Naruto\n"
+            "slots of 'Coal Narota': intent: TestbedIntents.call | person: Narota\n"
             "recognized: TestbedIntents.call {'person': 'Naruto'}",
             report.to_str(),
         )
 
     def test_not_recognized(self):
-        report = NLUReportEvent('file', 'Pass the salt', None, '\nintent: none', 'Pass the salt')
-        self.assertEqual('text: Pass the salt\nslots: intent: none\nrecognized: nothing', report.to_str())
+        report = NLUReportEvent('file', 'Pass the salt', None, [('none', 0.9)], {}, 'Pass the salt')
+        self.assertEqual('text: Pass the salt\ncommands: 0.90 none\nrecognized: nothing', report.to_str())
 
     def test_latency_to_str(self):
         t = datetime(2026, 11, 1, 12, 0, 0)
         latency = NLULatency(
             t, t + timedelta(seconds=2), t + timedelta(seconds=2.5),
-            t + timedelta(seconds=2.6), t + timedelta(seconds=2.8), t + timedelta(seconds=3),
+            t + timedelta(seconds=2.6), t + timedelta(seconds=2.7), t + timedelta(seconds=2.8), t + timedelta(seconds=3),
         )
         self.assertEqual(
-            'latency: recorded 12:00:00.000-12:00:02.000 (2.00s) | stt +0.50s | chroma +0.10s | ner +0.30s | emitted +1.00s',
+            'latency: recorded 12:00:00.000-12:00:02.000 (2.00s) | stt +0.50s | chroma +0.10s | decima +0.20s'
+            ' | ner +0.30s | emitted +1.00s',
             latency.to_str(),
         )
 
@@ -166,6 +256,7 @@ class SttTestCase(TestCase):
         self.assertEqual(Stt.LANGUAGES, services[Stt.NEMOTRON_LANGUAGES].languages)
         self.assertIsInstance(services[Stt.NEMOTRON_LANGUAGES], StreamingSTTService)
         self.assertIsInstance(services[Stt.WHISPER_KENLM], WhisperKenLMSTTService)
+        self.assertIsInstance(services[Stt.GIGAAM], GigaAMSTTService)
 
     def test_unknown_stt(self):
         with self.assertRaises(ValueError):
@@ -173,7 +264,7 @@ class SttTestCase(TestCase):
 
 
 def _report(file_id: str, text: str) -> NLUReportEvent:
-    return NLUReportEvent(file_id, text, None, '\nintent: TestbedIntents.call\nperson: Naruto', CALL.utter(dict(person='Naruto')))
+    return NLUReportEvent(file_id, text, None, [('TestbedIntents.call person=Naruto', 0.9)], {}, CALL.utter(dict(person='Naruto')))
 
 
 class TestbedChatServiceTestCase(TestCase):
@@ -185,6 +276,7 @@ class TestbedChatServiceTestCase(TestCase):
         self.assertEqual('Позвони Наруто', message.text)
         self.assertEqual(ChatCommand.MessageType.system, report.type)
         self.assertIn("recognized: TestbedIntents.call {'person': 'Naruto'}", report.text)
+        self.assertTrue(report.text.endswith('\nrecording: recording.wav'))
         self.assertEqual({}, service.held_reports)
 
     def test_text_of_recording_waits_for_its_report(self):

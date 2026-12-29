@@ -7,11 +7,13 @@ from brainbox.deciders import Collector
 from foundation_kaia.misc import Loc
 from grammatron import Template, VariableDub, TimedeltaDub, OrdinalDub, OptionsDub, Utterance
 from avatar.daemon import (
-    BrainBoxService, StreamingSTTService, WhisperKenLMSTTService, NLUService, NLUTextEvent, IntentsPack, State,
+    BrainBoxService, StreamingSTTService, WhisperKenLMSTTService, GigaAMSTTService, NLUService, NLUTextEvent, IntentsPack, State,
     SoundStreamingStartEvent, SoundEvent, RecognitionEvent, TemplatesRecognitionRequest, FreeSpeechRecognitionRequest,
-    MAIN_CONTEXT,
+    MAIN_CONTEXT, STTTrainingCommand,
 )
 from avatar.daemon.streaming_stt_service import IntentSource
+from avatar.daemon.streaming_stt_service.nlu_slots import NO_INTENT
+from avatar.daemon.streaming_stt_service.nlu_text_event import HeardText
 from avatar.messaging import AvatarDaemon, AvatarClient
 
 
@@ -28,7 +30,7 @@ TIME = Template('What time is it?')
 YES = Template('Yes')
 
 # Files of the tests are named after their text
-TEXTS = {'time.wav': 'What time is it', 'yes.wav': 'Yes', 'free.wav': 'Hello there'}
+TEXTS = {'time.wav': 'What time is it', 'yes.wav': 'Yes', 'free.wav': 'Hello there', 'long.wav': 'Tell me a long story'}
 # The text and the confidence of each stream forced to a language, as Nemotron gives them on the testbed recordings
 STREAMS = {
     'time.wav': {'en': ('What time is it', 0.99), 'ru': ('Уот тайм', 0.90)},
@@ -84,28 +86,45 @@ class WhisperKenLMMock(ISelfManagingDecider):
         return TEXTS[file]
 
 
+class GigaAMMock(ISelfManagingDecider):
+    def __init__(self):
+        self.requests = []
+
+    def get_name(self):
+        return 'GigaAM'
+
+    def transcribe(self, file, languages: list[str] | None = None, expected_words: list[str] | None = None,
+                   expected_phrases: dict[str, list[str]] | None = None, model: str | None = None) -> list[dict]:
+        self.requests.append(dict(languages=languages, words=expected_words, phrases=expected_phrases, model=model))
+        if file == 'silence.wav':
+            return []
+        found = [dict(word=word, phrase=None, confidence=0.5, before='', heard=TEXTS[file], after='') for word in expected_words or []]
+        if file == 'long.wav':
+            found = None
+        return [dict(text=TEXTS[file], languages=languages, probability=1, found=found)]
+
+
 class ChromaMock(ISelfManagingDecider):
+    def __init__(self, scores: dict[str, float] | None = None):
+        # The most probable command is always from another context
+        self.scores = scores or {YES.get_name(): 0.9, TIME.get_name(): 0.5, NO_INTENT: -0.8}
+
     def get_name(self):
         return 'Chroma'
 
-    def find_neighbors(self, text: str, k: int = 5, collection_name: str | None = None) -> list[dict]:
-        # The closest neighbour is always from another context
-        return [dict(text='Yes', intent=YES.get_name(), distance=0.01), dict(text=text, intent=TIME.get_name(), distance=0.05)]
+    def classify(self, texts: list[str], collection_name: str | None = None, by_nearest: bool = False) -> list[dict[str, float]]:
+        return [self.scores for _ in texts]
 
 
 class LlamaLoraServerMock(ISelfManagingDecider):
+    def __init__(self, answer: str = f'\nintent: {YES.get_name()}'):
+        self.answer = answer
+
     def get_name(self):
         return 'LlamaLoraServer'
 
     def completion(self, task_name: str, prompt: str, max_tokens: int = 32):
-        return f'\nintent: {YES.get_name()}'
-
-
-def _result(text, intent, slots=None, distance=0.05):
-    result = [dict(tags=dict(kind='neighbors'), result=[dict(text=text, intent=intent, distance=distance)])]
-    if slots is not None:
-        result.append(dict(tags=dict(kind='slots'), result=slots))
-    return result
+        return self.answer
 
 
 class TranscriptionTestCase(TestCase):
@@ -114,13 +133,14 @@ class TranscriptionTestCase(TestCase):
         self.folder = self.temp_folder.__enter__()
         self.nemotron = NemotronMock(self.folder)
         self.whisper = WhisperKenLMMock()
+        self.gigaam = GigaAMMock()
 
     def tearDown(self):
         self.temp_folder.__exit__(None, None, None)
 
     def run_service(self, service, *messages):
         self.service = service
-        with BrainBox.Api.serverless_test([self.nemotron, self.whisper]) as api:
+        with BrainBox.Api.serverless_test([self.nemotron, self.whisper, self.gigaam]) as api:
             proc = AvatarDaemon(AvatarClient.default(), timeout_in_pull_in_seconds=0)
             proc.rules.bind(service)
             proc.rules.bind(BrainBoxService(api))
@@ -192,6 +212,52 @@ class TranscriptionTestCase(TestCase):
         self.assertEqual(request, result.request)
         self.assertEqual([['de']], self.whisper.languages)
 
+    def test_gigaam_templates(self):
+        training = STTTrainingCommand([IntentsPack(MAIN_CONTEXT, (DATE, CHARACTER, SET_TIMER, TIME)), IntentsPack('Confirmation', (YES,))])
+        words = ['Today', 'Tomorrow', 'Ocean', 'Forest']
+        phrases = {
+            'What is the date?': [],
+            'What date is *?': ['Today', 'Tomorrow'],
+            'I want to talk with *': ['Ocean', 'Forest'],
+            'What time is it?': [],
+        }
+        for request, words, phrases in (
+            (TemplatesRecognitionRequest(), words, phrases),
+            (TemplatesRecognitionRequest('Confirmation'), [], {'Yes': []}),
+        ):
+            result = self.run_service(GigaAMSTTService(State(language='de')), training, request, SoundEvent('time.wav'))
+            self.assertEqual(('time.wav', 'What time is it', request, None), (result.file_id, result.text, result.request, result.error))
+            self.assertEqual(words, [option.word for option in result.hearings[0].found])
+            self.assertEqual(
+                dict(languages=['en', 'de', 'ru'], words=words, phrases=phrases, model='multilingual'), self.gigaam.requests[-1]
+            )
+
+    def test_gigaam_free_speech(self):
+        for request, state, languages in (
+            (FreeSpeechRecognitionRequest(), State(language='de'), ['de']),
+            (FreeSpeechRecognitionRequest(language='ru'), State(language='de'), ['ru']),
+            (FreeSpeechRecognitionRequest(), State(language=None), ['en', 'de', 'ru']),
+        ):
+            result = self.run_service(
+                GigaAMSTTService(state), STTTrainingCommand([IntentsPack(MAIN_CONTEXT, (DATE,))]), request, SoundEvent('free.wav')
+            )
+            self.assertEqual(('Hello there', request), (result.text, result.request))
+            self.assertEqual(dict(languages=languages, words=None, phrases=None, model='multilingual'), self.gigaam.requests[-1])
+
+    def test_gigaam_long_recording(self):
+        result = self.run_service(GigaAMSTTService(State()), SoundEvent('long.wav'))
+        self.assertEqual([HeardText(TEXTS['long.wav'], 1, ['en', 'de', 'ru'], None)], result.hearings)
+
+    def test_gigaam_nothing_heard(self):
+        result = self.run_service(GigaAMSTTService(State()), SoundEvent('silence.wav'))
+        self.assertEqual(('', [], None), (result.text, result.hearings, result.error))
+
+    def test_gigaam_error(self):
+        result = self.run_service(GigaAMSTTService(State()), FreeSpeechRecognitionRequest(), SoundEvent('unknown.wav'))
+        self.assertIsNone(result.text)
+        self.assertIn('KeyError', result.error)
+        self.assertIsNone(self.service.requested)
+
 
 class NLUServiceTestCase(TestCase):
     def run_service(self, *messages, **kwargs):
@@ -252,14 +318,22 @@ class PipelineTestCase(TestCase):
 
 class NluResultsTestCase(TestCase):
     def setUp(self):
-        self.templates = {t.get_name(): t for t in (SET_TIMER, CANCEL_TIMER, DATE, CHARACTER, TIME)}
         self.with_slots = NLUService(slots_adapter='nlu-slots')
         self.without_slots = NLUService()
         self.agreement = NLUService(slots_adapter='nlu-slots', intent_source=IntentSource.AGREEMENT)
         self.lora = NLUService(slots_adapter='nlu-slots', intent_source=IntentSource.LORA)
 
-    def recognize(self, service, text, intent, slots=None, distance=0.05):
-        return service.parse_nlu_results(self.templates, _result(text, intent.get_name(), slots, distance))
+    def recognize(self, service, text, intent, slots=None, score=0.5):
+        chroma = ChromaMock({intent.get_name(): score, NO_INTENT: -0.8})
+        with BrainBox.Api.serverless_test([chroma, LlamaLoraServerMock(slots)]) as api:
+            proc = AvatarDaemon(AvatarClient.default(), timeout_in_pull_in_seconds=0)
+            proc.rules.bind(service)
+            proc.rules.bind(BrainBoxService(api))
+            proc.client.push(NLUService.TrainingCommand([IntentsPack(MAIN_CONTEXT, (SET_TIMER, CANCEL_TIMER, DATE, CHARACTER, TIME))]))
+            event = NLUTextEvent('said.wav', text, TemplatesRecognitionRequest())
+            result = proc.debug_and_stop_by_message_type(RecognitionEvent, event).messages[-1]
+        self.assertIsNone(result.error)
+        return result.recognition if isinstance(result.recognition, Utterance) else None
 
     def label(self, template):
         return '.'.join(template.get_name().split('.')[-2:])
@@ -287,19 +361,18 @@ class NluResultsTestCase(TestCase):
     def test_chroma_ignores_the_intent_of_the_model(self):
         recognition = self.recognize(self.with_slots, 'Cancel the second timer', CANCEL_TIMER, f'\nintent: {self.label(TIME)}\nindex: 2')
         self.assertEqual({'index': 2}, recognition.value)
-        self.assertIsNone(self.recognize(self.with_slots, 'Cancel', CANCEL_TIMER, f'\nintent: {self.label(CANCEL_TIMER)}', distance=0.5))
+        self.assertIsNone(self.recognize(self.with_slots, 'Cancel', CANCEL_TIMER, f'\nintent: {self.label(CANCEL_TIMER)}', score=-0.5))
 
     def test_agreement_accepts_beyond_the_threshold(self):
         recognition = self.recognize(self.agreement, 'Cancel the second timer', CANCEL_TIMER,
-                                     f'\nintent: {self.label(CANCEL_TIMER)}\nindex: 2', distance=0.5)
+                                     f'\nintent: {self.label(CANCEL_TIMER)}\nindex: 2', score=-0.5)
         self.assertEqual({'index': 2}, recognition.value)
 
     def test_disagreement_rejects_below_the_threshold(self):
-        self.assertIsNone(self.recognize(self.agreement, 'What time is it', TIME, f'\nintent: {self.label(SET_TIMER)}', distance=0.01))
+        self.assertIsNone(self.recognize(self.agreement, 'What time is it', TIME, f'\nintent: {self.label(SET_TIMER)}', score=0.9))
 
     def test_lora_decides_without_chroma(self):
-        result = [dict(tags=dict(kind='slots'), result=f'\nintent: {self.label(CANCEL_TIMER)}\nindex: 2')]
-        recognition = self.lora.parse_nlu_results(self.templates, result)
+        recognition = self.recognize(self.lora, 'Cancel the second timer', TIME, f'\nintent: {self.label(CANCEL_TIMER)}\nindex: 2')
         self.assertEqual({'index': 2}, recognition.value)
         self.assertEqual(CANCEL_TIMER.get_name(), recognition.template.get_name())
 

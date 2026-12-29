@@ -6,6 +6,6 @@ if __name__ == '__main__':
     run_nlu_testbed(
         TestbedIntents.get_templates(),
         Chara.Apis.content_folder/'nlu_testbed',
-        stt=Stt.NEMOTRON_LANGUAGES,
+        stt=Stt.GIGAAM,
         deploy_models=False
     )

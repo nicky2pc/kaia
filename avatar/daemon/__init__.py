@@ -12,7 +12,7 @@ from .mock_sound_service import MockSoundService, MockVoiceoverService
 from .volume_control_service import VolumeControlService
 from .chat_service import ChatService
 from .stt_integration_service import STTIntegrationService
-from .streaming_stt_service import StreamingSTTService, WhisperKenLMSTTService, NLUService, NLUTextEvent
+from .streaming_stt_service import StreamingSTTService, WhisperKenLMSTTService, GigaAMSTTService, NLUService, NLUTextEvent
 from .tts_integration_service import TTSIntegrationService
 from .sound_command_unblocker_service import SoundPlayUnblockerService
 from .user_walk_in_service import UserWalkInService

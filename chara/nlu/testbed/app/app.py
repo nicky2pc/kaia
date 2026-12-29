@@ -6,11 +6,11 @@ import requests
 from grammatron import Template
 from foundation_kaia.misc import Loc
 from avatar.app import compile_frontend
-from avatar.daemon import StreamingSTTService, STTIntegrationService, SilenceLevelService, State
+from avatar.daemon import StreamingSTTService, GigaAMSTTService, STTIntegrationService, SilenceLevelService, State
 from avatar.daemon.streaming_stt_service import IntentSource
 from brainbox import BrainBox
 from brainbox.framework import BrainBoxSetup, BrainBoxServer, BrainBoxServerSettings, BrainBoxLocations, ControllerRegistry, AlwaysOnPlanner
-from brainbox.deciders import WhisperKenLM, Nemotron, Chroma, LlamaLoraSFTTrainer, LlamaLoraServer
+from brainbox.deciders import WhisperKenLM, Nemotron, GigaAM, Chroma, Decima, LlamaLoraSFTTrainer, LlamaLoraServer
 from chara.nlu.ner_training import NerTrainingPipeline
 from chara.nlu.scripts import deploy_ultimate_nlu
 from kaia.app import KaiaAppSettings, AvatarDaemonAppSettings, KaiaApp
@@ -24,7 +24,9 @@ class Stt:
     # Nemotron in each of LANGUAGES at once, the most confident text is taken, see StreamingSTTService
     NEMOTRON_LANGUAGES = 'nemotron-languages'
     WHISPER_KENLM = 'whisper-kenlm'
-    ALL = (NEMOTRON, NEMOTRON_LANGUAGES, WHISPER_KENLM)
+    # The whole recording in each of LANGUAGES with the options of the commands, see GigaAMSTTService
+    GIGAAM = 'gigaam'
+    ALL = (NEMOTRON, NEMOTRON_LANGUAGES, WHISPER_KENLM, GIGAAM)
     LANGUAGES = ('en', 'de', 'ru')
 
 
@@ -42,12 +44,15 @@ class TestbedDaemonSettings(AvatarDaemonAppSettings):
             return StreamingSTTService(state, app.brainbox_cache_folder, languages=Stt.LANGUAGES)
         if self.stt == Stt.WHISPER_KENLM:
             return SilenceSkippingWhisperKenLMSTTService(state, app.brainbox_cache_folder, languages=Stt.LANGUAGES)
+        if self.stt == Stt.GIGAAM:
+            return GigaAMSTTService(state, languages=Stt.LANGUAGES)
         raise ValueError(f"Unknown STT `{self.stt}`, expected one of {Stt.ALL}")
 
     def create_nlu_service(self, app: KaiaApp, state: State):
         ner = NerTrainingPipeline()
         return ReportingNLUService(
-            slots_adapter=ner.ADAPTER, slots_model=ner.model_id, intent_source=self.intent_source, brainbox_api=app.brainbox_api,
+            slots_adapter=ner.ADAPTER, slots_model=ner.model_id, intent_source=self.intent_source, double_check=True,
+            brainbox_api=app.brainbox_api,
         )
 
     def create_testbed_service(self, app: KaiaApp, state: State):
@@ -91,8 +96,11 @@ def testbed_deciders(stt: str | None = None) -> BrainBoxSetup:
     setup = BrainBoxSetup()
     if stt is None or stt in (Stt.NEMOTRON, Stt.NEMOTRON_LANGUAGES):
         setup.up(Nemotron, model='multilingual')
+    if stt is None or stt == Stt.GIGAAM:
+        setup.up(GigaAM, model='multilingual')
     # WhisperKenLM is also needed for the training of KenLM
-    setup.up(WhisperKenLM).up(Chroma).up(LlamaLoraServer, parameter=NerTrainingPipeline().model_id).up(LlamaLoraSFTTrainer)
+    setup.up(WhisperKenLM).up(Chroma).up(Decima, model='base')
+    setup.up(LlamaLoraServer, parameter=NerTrainingPipeline().model_id).up(LlamaLoraSFTTrainer)
     return setup
 
 

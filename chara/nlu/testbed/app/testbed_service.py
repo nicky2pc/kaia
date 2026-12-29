@@ -96,6 +96,8 @@ class TestbedChatService(ChatService):
     def _report(self, report: NLUReportEvent) -> ChatCommand:
         languages = self._languages(report)
         text = report.to_str() if languages is None else languages + '\n' + report.to_str()
+        if not report.file_id.startswith(TYPED_PREFIX):
+            text += f'\nrecording: {report.file_id}'  # in the cache of BrainBox, see evaluate_on_recordings
         return ChatCommand(text, ChatCommand.MessageType.system)
 
     def _languages(self, report: NLUReportEvent) -> str | None:

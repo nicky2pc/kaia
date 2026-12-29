@@ -1,10 +1,14 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 from brainbox import BrainBox
 from grammatron import Utterance
 from avatar.daemon import NLUService, NLUTextEvent, RecognitionEvent, BrainBoxService
 from avatar.daemon.common import IMessage, message_handler, SoundStreamingStartEvent, SoundStreamingEndEvent
+from avatar.daemon.streaming_stt_service.nlu_hypotheses import VoiceCommand
+from avatar.daemon.streaming_stt_service.nlu_service import Meaning
+from avatar.daemon.streaming_stt_service.nlu_slots import intent_label
+from avatar.daemon.streaming_stt_service.nlu_text_event import HeardText
 
 
 def _local(timestamp: datetime | None) -> datetime | None:
@@ -28,12 +32,13 @@ def _delta(name: str, start: datetime | None, end: datetime | None) -> str | Non
 class NLULatency:
     """
     When each stage of the recognition of one text finished. The recording and the STT are the timestamps
-    of the avatar messages, Chroma and NER are the finish of their BrainBox jobs.
+    of the avatar messages, Chroma, Decima and NER are the finish of their BrainBox jobs.
     """
     recording_started: datetime | None = None
     recording_finished: datetime | None = None
     stt_finished: datetime | None = None
     chroma_finished: datetime | None = None
+    decima_finished: datetime | None = None
     ner_finished: datetime | None = None
     emitted: datetime | None = None
 
@@ -44,6 +49,7 @@ class NLULatency:
             parts.append(f'recorded {_time(self.recording_started)}-{_time(self.recording_finished)} ({duration:.2f}s)')
         parts.append(_delta('stt', self.recording_finished, self.stt_finished))
         parts.append(_delta('chroma', self.stt_finished, self.chroma_finished))
+        parts.append(_delta('decima', self.stt_finished, self.decima_finished))
         parts.append(_delta('ner', self.stt_finished, self.ner_finished))
         parts.append(_delta('emitted', self.recording_finished, self.emitted))
         return 'latency: ' + ' | '.join(part for part in parts if part is not None)
@@ -53,25 +59,34 @@ class NLULatency:
 class NLUReportEvent(IMessage):
     """Everything NLUService saw while recognizing one text"""
     file_id: str
-    text: str | None
-    neighbors: list[dict] | None
-    slots: str | None
+    text: str | None  # the most probable of the heard ones, or the one that has given the command
+    hearings: list[HeardText] | None  # everything that may have been heard
+    commands: list[tuple[str, float]]  # with their probabilities, the most probable first
+    slots: dict[str, str]  # the raw outputs of the slots model by the texts it was asked about
     recognition: str | Utterance | None
     error: Any = None
     latency: NLULatency | None = None
+    double_check: list[tuple[str, float]] = field(default_factory=list)  # the commands, and how sure Decima is that they are wanted
 
-    def to_str(self, neighbors_count: int = 3) -> str:
+    def to_str(self, count: int = 3) -> str:
         lines = [f'text: {self.text}']
         if self.error is not None:
             lines.append(f'error: {self.error}')
-        if self.neighbors is not None:
-            lines.append('neighbors:')
-            for neighbor in self.neighbors[:neighbors_count]:
-                lines.append(f"  {neighbor['distance']:.3f} {_label(neighbor['intent'])}: {neighbor['text']}")
-        if self.slots is not None:
-            lines.append('slots: ' + ' | '.join(line for line in self.slots.strip().splitlines()))
+        for hearing in self.hearings or []:
+            lines.append(f"heard: {hearing.probability:.2f} {hearing.text!r} ({', '.join(hearing.languages)})")
+            for option in (hearing.found or [])[:count]:
+                said, heard = option.word, option.heard
+                if option.phrase is not None:
+                    said, heard = option.phrase.replace('*', option.word or ''), hearing.text
+                lines.append(f'  {option.confidence:.2f} {said!r} instead of {heard!r}')
+        if len(self.commands) > 0:
+            lines.append('commands: ' + ' | '.join(f'{probability:.2f} {name}' for name, probability in self.commands[:count]))
+        if len(self.double_check) > 0:
+            lines.append('double check: ' + ' | '.join(f'{yes:.2f} {name}' for name, yes in self.double_check))
+        for text, slots in self.slots.items():
+            lines.append(f'slots of {text!r}: ' + ' | '.join(line for line in slots.strip().splitlines()))
         if isinstance(self.recognition, Utterance):
-            lines.append(f'recognized: {_label(self.recognition.template.get_name())} {self.recognition.value}')
+            lines.append(f'recognized: {intent_label(self.recognition.template.get_name())} {self.recognition.value}')
         else:
             lines.append('recognized: nothing')
         if self.latency is not None:
@@ -79,8 +94,11 @@ class NLUReportEvent(IMessage):
         return '\n'.join(lines)
 
 
-def _label(intent: str) -> str:
-    return '.'.join(intent.split('.')[-2:])
+def _name(command: VoiceCommand) -> str:
+    """`Intents.call person=Lyudmila`"""
+    if command.variable is not None:
+        return f'{intent_label(command.intent)} {command.variable}={command.value}'
+    return intent_label(command.intent) + ('' if command.is_listed else ' (no option of the list)')
 
 
 def _recording(file_id: str) -> str:
@@ -89,13 +107,14 @@ def _recording(file_id: str) -> str:
 
 class ReportingNLUService(NLUService):
     """
-    NLUService that also reports the neighbors from Chroma, the raw output of the slots model and the latency.
-    Without `brainbox_api`, the latency has no Chroma and NER.
+    NLUService that also reports everything that was heard, the probabilities of the commands, the raw output of the slots model
+    and the latency. Without `brainbox_api`, the latency has no Chroma, Decima and NER.
     """
     def __init__(self, *args, brainbox_api: BrainBox.Api | None = None, **kwargs):
         super().__init__(*args, **kwargs)
         self.brainbox_api = brainbox_api
-        self._results: list[dict] | None = None
+        self._meaning = Meaning([])
+        self._jobs: list[str] = []
         self.recording_started: dict[str, datetime] = {}
         self.recording_finished: dict[str, datetime] = {}
 
@@ -111,39 +130,45 @@ class ReportingNLUService(NLUService):
             return
         self.recording_finished[recording] = _local(event.envelop.timestamp)
 
-    def parse_nlu_results(self, intent_to_template, results):
-        self._results = results
-        return super().parse_nlu_results(intent_to_template, results)
+    def interpret(self, event):
+        self._meaning = super().interpret(event)
+        return self._meaning
+
+    def execute(self, event, tasks):
+        results = super().execute(event, tasks)
+        self._jobs += [task.optionals.id for task in tasks]
+        return results
 
     @message_handler.with_call(BrainBoxService.Command, BrainBoxService.Confirmation)
     def recognize(self, event: NLUTextEvent) -> tuple[RecognitionEvent | NLUReportEvent, ...]:
-        self._results = None
+        self._meaning, self._jobs = Meaning([]), []
         recognition = super().recognize(event).ensure_envelop()
-        items = {item['tags']['kind']: item for item in (self._results or [])}
-        results = {kind: item['result'] for kind, item in items.items()}
         report = NLUReportEvent(
             event.file_id,
-            event.text,
-            results.get('neighbors'),
-            results.get('slots'),
+            self._meaning.text or event.text,
+            event.hearings,
+            [(_name(candidate.command), candidate.probability) for candidate in self._meaning.candidates],
+            self._meaning.slots,
             recognition.recognition,
             recognition.error,
-            self._latency(event, recognition, items),
+            self._latency(event, recognition),
+            [(_name(candidate.command), candidate.yes) for candidate in self._meaning.candidates if candidate.yes is not None],
         )
         return recognition, report
 
-    def _latency(self, event: NLUTextEvent, recognition: RecognitionEvent, items: dict[str, dict]) -> NLULatency:
+    def _latency(self, event: NLUTextEvent, recognition: RecognitionEvent) -> NLULatency:
         recording = _recording(event.file_id)
         finished = {}
-        if self.brainbox_api is not None and len(items) > 0:
-            ids = {kind: item['id'] for kind, item in items.items()}
-            summaries = self.brainbox_api.jobs.get_job_summaries(list(ids.values()))
-            finished = {kind: _local(summary.finished_timestamp) for kind, summary in zip(ids, summaries)}
+        if self.brainbox_api is not None and len(self._jobs) > 0:
+            for id, summary in zip(self._jobs, self.brainbox_api.jobs.get_job_summaries(self._jobs)):
+                stage = 'ner' if '.nlu-slots' in id else 'decima' if '.nlu-confirm' in id else 'chroma'
+                finished[stage] = max(_local(summary.finished_timestamp), finished.get(stage, datetime.min))
         return NLULatency(
             recording_started=self.recording_started.pop(recording, None),
             recording_finished=self.recording_finished.pop(recording, None),
             stt_finished=_local(event.envelop.timestamp),
-            chroma_finished=finished.get('neighbors'),
-            ner_finished=finished.get('slots'),
+            chroma_finished=finished.get('chroma'),
+            decima_finished=finished.get('decima'),
+            ner_finished=finished.get('ner'),
             emitted=_local(recognition.envelop.timestamp),
         )
