@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+from avatar.daemon.streaming_stt_service.nlu_service import OPTION_COLLECTION
 from brainbox import BrainBox
 from brainbox.deciders import Chroma, LlamaLoraServer, WhisperKenLM
 from chara.common import Chara
@@ -12,7 +13,7 @@ def deploy_ultimate_nlu(api: BrainBox.Api, folder: Path | None = None):
     """
     Deploys the artifacts of train_ultimate_nlu on the current `folder`/dataset.json to the BrainBox `api`,
     e.g. the one of a running Kaia. The KenLM model is uploaded, a running WhisperKenLM keeps the old one until restarted.
-    The Chroma collection is imported with the saved embeddings; LlamaLoraServer picks up the uploaded adapter on the next request.
+    The Chroma collections are imported with the saved embeddings; LlamaLoraServer picks up the uploaded adapter on the next request.
     """
     if folder is None:
         folder = default_ultimate_nlu_folder()
@@ -26,6 +27,7 @@ def deploy_ultimate_nlu(api: BrainBox.Api, folder: Path | None = None):
     api.resources(WhisperKenLM).upload('lm/lm.binary', artifacts/'lm.binary')
     print('KenLM is deployed')
     api.execute(Chroma.new_task().import_collection(json.loads((artifacts/'chroma_collection.json').read_text())))
-    print('Chroma index is deployed')
+    api.execute(Chroma.new_task().import_collection(json.loads((artifacts/'chroma_options.json').read_text()), OPTION_COLLECTION))
+    print('Chroma collections are deployed')
     api.resources(LlamaLoraServer).upload(f'models/{ner.model_id}/lora_adapters/{ner.ADAPTER}.gguf', report.ner.adapter_file)
     print('Slots adapter is deployed')

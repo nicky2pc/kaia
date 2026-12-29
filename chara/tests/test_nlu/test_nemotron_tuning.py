@@ -1,10 +1,13 @@
+import json
 import random
 import sys
 from pathlib import Path
 from unittest import TestCase
 import chara
+from foundation_kaia.misc import Loc
 
 sys.path.insert(0, str(Path(chara.__file__).parent/'nlu'/'nemotron_tuning'))
+import build_dataset  # noqa: E402
 import manifest  # noqa: E402
 import metrics  # noqa: E402
 import words  # noqa: E402
@@ -135,3 +138,11 @@ class ManifestTestCase(TestCase):
 
     def test_transcript_closes_with_the_language_tag(self):
         self.assertEqual('Call Anna. <en-US>', manifest.transcript(dict(text='Call Anna.', language='en-US')))
+
+
+class BuildDatasetTestCase(TestCase):
+    def test_numbers_in_digits_are_not_voiced(self):
+        with Loc.create_test_folder() as folder:
+            texts = ['Remind me in ten minutes', 'Remind me in 10 minutes', 'Stop the 2nd alarm']
+            (folder/'dataset.json').write_text(json.dumps([dict(text=text, language='en') for text in texts]))
+            self.assertEqual(texts[:1], [r['text'] for r in build_dataset.read_phrases([folder/'dataset.json'])])

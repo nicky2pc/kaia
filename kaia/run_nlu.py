@@ -7,20 +7,20 @@ from kaia.app import KaiaAppSettings, AvatarDaemonAppSettings, KaiaApp, Assistan
 from foundation_kaia.misc import Loc
 from foundation_kaia.fork import Fork
 from avatar.app import compile_frontend
-from avatar.daemon import StreamingSTTService, NLUService, State
+from avatar.daemon import GigaAMSTTService, NLUService, State, STTIntegrationService
 from avatar.daemon.streaming_stt_service import IntentSource
 from brainbox import BrainBox
-from brainbox.deciders import WhisperKenLM, Nemotron, Chroma, LlamaLoraSFTTrainer, LlamaLoraServer, Ollama
+from brainbox.deciders import WhisperKenLM, GigaAM, Chroma, Decima, LlamaLoraSFTTrainer, LlamaLoraServer, Ollama
 from grammatron import Template
 from chara.common import Chara
 from chara.nlu.ner_training import NerTrainingPipeline
-from chara.nlu.scripts import create_dataset, create_negatives, train_ultimate_nlu
+from chara.nlu.scripts import create_dataset, create_negatives, create_option_negatives, train_ultimate_nlu, deploy_ultimate_nlu
 from chara.nlu.scripts.common import default_ultimate_nlu_folder
 
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--folder', default=str(default_ultimate_nlu_folder()),
-                    help='Folder with dataset.json and, optionally, negatives.txt, see chara/nlu/scripts')
+                    help='Folder with dataset.json, option-negatives.json and, optionally, negatives.txt, see chara/nlu/scripts')
 parser.add_argument('--generate', action='store_true',
                     help='Adds a new run of paraphrases and negatives to the folder before the training; needs the LLM in BrainBox (Ollama)')
 parser.add_argument('--model', default='mistral-small', help='The LLM that generates the dataset and the negatives')
@@ -44,10 +44,16 @@ class NluAvatarDaemonAppSettings(AvatarDaemonAppSettings):
     intent_source: str = IntentSource.CHROMA
 
     def create_stt_service(self, app: KaiaApp, state: State):
-        return StreamingSTTService(state, app.brainbox_cache_folder)
+        return GigaAMSTTService(state)
 
     def create_nlu_service(self, app: KaiaApp, state: State):
-        return NLUService(slots_adapter=self.slots_adapter, slots_model=self.slots_model, intent_source=self.intent_source)
+        return NLUService(
+            slots_adapter=self.slots_adapter, slots_model=self.slots_model, intent_source=self.intent_source, double_check=True,
+        )
+
+    def create_sound_event_to_stt_command(self, app: KaiaApp, state: State):
+        # GigaAM starts when the recording is finished, and a long one takes more than the default 5 seconds
+        return STTIntegrationService(app.brainbox_cache_folder, 16000, False, results_timeout_in_seconds=30)
 
 
 if __name__ == '__main__':
@@ -61,8 +67,9 @@ if __name__ == '__main__':
     settings.brainbox.deciders_files_in_kaia_working_folder = False
     settings.custom_avatar_resources_folder = Loc.root_folder/'kaia/app/files/avatar-resources'
     ner = NerTrainingPipeline()
-    # Nemotron recognizes the speech, WhisperKenLM is needed only for the training of KenLM
-    settings.brainbox_setup.up(Nemotron, model='multilingual').up(WhisperKenLM).up(Chroma).up(LlamaLoraServer, parameter=ner.model_id).up(LlamaLoraSFTTrainer)
+    # GigaAM recognizes the speech, WhisperKenLM is needed only for the training of KenLM
+    settings.brainbox_setup.up(GigaAM, model='multilingual').up(WhisperKenLM).up(Chroma).up(Decima, model='base')
+    settings.brainbox_setup.up(LlamaLoraServer, parameter=ner.model_id).up(LlamaLoraSFTTrainer)
     if args.generate:
         # The model given by --model must be available in this Ollama
         settings.brainbox_setup.up(Ollama)
@@ -81,8 +88,10 @@ if __name__ == '__main__':
         if args.generate:
             create_dataset(kaia_intent_templates(), args.model, folder=folder)
             create_negatives(args.model, folder=folder)
+            create_option_negatives(kaia_intent_templates(), args.model, folder=folder)
         # Restored from the cache while the dataset and the negatives are the same
         print(train_ultimate_nlu(folder))
+        deploy_ultimate_nlu(Chara.Apis.brainbox_api, folder)
 
         app.get_fork_app(None).run()
         app.avatar_api.wait_for_connection(30)

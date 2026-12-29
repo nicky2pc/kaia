@@ -18,6 +18,7 @@ Russian has only four Piper voices: add real recordings or cloned voices for it,
 import argparse
 import json
 import random
+import re
 import shutil
 from pathlib import Path
 import requests
@@ -124,13 +125,17 @@ def voice_over(jobs: list[dict], catalog: dict, out: Path, part_names: dict[str,
             print(part, len(records[part]), 'utterances in', out/file_name)
 
 
+def read_phrases(paths: list[str]) -> list[dict]:
+    """Of the NLU datasets, without those that have a number in digits: Nemotron writes it in words"""
+    return [r for path in paths for r in json.loads(Path(path).read_text()) if not re.search(r'\d', r['text'])]
+
+
 def tts(args):
     rnd = random.Random(args.seed)
     texts_by_language = {}
-    for path in args.dataset:
-        for record in json.loads(Path(path).read_text()):
-            if record['language'] in VOICES:
-                texts_by_language.setdefault(record['language'], set()).add(manifest.as_model_writes(record['text']))
+    for record in read_phrases(args.dataset):
+        if record['language'] in VOICES:
+            texts_by_language.setdefault(record['language'], set()).add(manifest.as_model_writes(record['text']))
     if args.limit is not None:
         texts_by_language = {l: set(rnd.sample(sorted(t), min(args.limit, len(t)))) for l, t in texts_by_language.items()}
     catalog = piper_catalog()
@@ -143,7 +148,7 @@ def tts(args):
 def words(args):
     """The words and the speakers of the test are never in the training set: the test measures hearing and not memory"""
     rnd = random.Random(args.seed)
-    dataset = [r for path in args.dataset for r in json.loads(Path(path).read_text())]
+    dataset = read_phrases(args.dataset)
     known = {w for r in dataset for w in manifest.normalize(r['text']).split()}
     held_out = [r for path in args.hold_out for r in manifest.read(path)]
     known |= {w for r in held_out for w in manifest.normalize(r['text']).split()}

@@ -1,3 +1,4 @@
+import itertools
 import json
 import random
 from collections import defaultdict
@@ -8,7 +9,7 @@ from brainbox.deciders.text.llama_lora_sft_trainer.app.interface import Training
 from chara.common import Chara
 from ..slm_training.pipeline import LlamaLoraPipeline, training_run_folder
 from ..slm_training.stats import TrainingRunStats, CheckpointValStats
-from .dataset import record_to_sample, synthetic_timer_records, negative_to_sample
+from .dataset import record_to_sample, synthetic_timer_records, negative_to_sample, add_other_words
 
 
 def default_training_settings() -> TrainingSettings:
@@ -42,7 +43,8 @@ class NerTrainingPipeline:
     from Chroma, from this model or from their agreement is set by its `intent_source`.
 
     All the intents are learned: `samples_per_intent` records for the intents with variables, which also have to learn
-    the values, `samples_per_slot_free_intent` for the others. `negatives` are phrases that are not commands.
+    the values, `samples_per_slot_free_intent` for the others. `negatives` are phrases that are not commands,
+    `other_words_share` of the samples also have words that mean nothing for the command.
     Every checkpoint is validated on the records with held-out texts,
     and the best one is saved as the adapter ADAPTER for LlamaLoraServer.
     """
@@ -56,6 +58,7 @@ class NerTrainingPipeline:
                  test_share: float = 0.15,
                  settings: TrainingSettings | None = None,
                  synthetic_timers_per_language: int = 60,
+                 other_words_share: float = 0.25,
                  seed: int = 0,
                  ):
         self.model_id = model_id
@@ -65,6 +68,7 @@ class NerTrainingPipeline:
         self.test_share = test_share
         self.settings = settings if settings is not None else default_training_settings()
         self.synthetic_timers_per_language = synthetic_timers_per_language
+        self.other_words_share = other_words_share
         self.seed = seed
 
     def __call__(self, text_dataset: list[dict], negatives: list[str] | None = None) -> NerTrainingReport:
@@ -95,8 +99,9 @@ class NerTrainingPipeline:
         intents_with_values = {r['intent'] for r in text_dataset if r['values']}
         records = list(text_dataset)
         timer_intents = {r['intent'] for r in records if any(v['type'] == 'TimedeltaDub' for v in r['values'])}
-        for intent in sorted(timer_intents):
-            records.extend(synthetic_timer_records(intent, self.synthetic_timers_per_language, self.seed))
+        languages = {r['language'] for r in text_dataset}
+        for intent in sorted(timer_intents) if self.synthetic_timers_per_language > 0 else ():
+            records.extend(synthetic_timer_records(intent, languages, self.synthetic_timers_per_language, self.seed))
         rnd = random.Random(self.seed)
         texts = sorted({r['text'] for r in records})
         test_texts = set(rnd.sample(texts, int(len(texts) * self.test_share)))
@@ -105,7 +110,7 @@ class NerTrainingPipeline:
             sample = record_to_sample(record)
             if sample is None:
                 continue
-            sample.update(intent=record['intent'], language=record['language'])
+            sample.update(intent=record['intent'], language=record['language'], variables=frozenset(v['name'] for v in record['values']))
             options = frozenset((v['name'], v['value']) for v in record['values'] if v['type'] == 'OptionsDub')
             by_intent[record['intent']][record['text'] in test_texts].append((sample, options))
         train, validation = [], []
@@ -114,7 +119,7 @@ class NerTrainingPipeline:
             rnd.shuffle(intent_train)
             rnd.shuffle(intent_validation)
             limit = self.samples_per_intent if intent in intents_with_values else self.samples_per_slot_free_intent
-            train.extend(self._take_covering_options(intent_train, limit))
+            train.extend(self._take_samples(intent_train, limit))
             validation.extend(sample for sample, _ in intent_validation[:self.validation_per_intent])
         negatives = sorted(set(negatives))
         rnd.shuffle(negatives)
@@ -124,7 +129,28 @@ class NerTrainingPipeline:
             sample.update(intent='none', language='none')
             (validation if i < held else train).append(sample)
         rnd.shuffle(train)
-        return train, validation
+
+        def with_other_words(samples: list[dict]) -> list[dict]:
+            return [add_other_words(s, negatives[held:], rnd) if rnd.random() < self.other_words_share else s for s in samples]
+
+        return with_other_words(train), with_other_words(validation)
+
+    def _take_samples(self, samples: list[tuple[dict, frozenset]], limit: int | None) -> list[dict]:
+        """
+        About `limit` samples, equally many with each set of variables: the dataset has each phrase with several options, so most of
+        the phrases have one, and the model would find it everywhere. The rare phrases are repeated
+        """
+        if limit is None:
+            return self._take_covering_options(samples, limit)
+        by_variables, result = defaultdict(list), []
+        for sample, options in samples:
+            by_variables[sample['variables']].append((sample, options))
+        most = max(map(len, by_variables.values()), default=0)
+        for group in by_variables.values():
+            share = min(most, limit // len(by_variables))
+            taken = self._take_covering_options(group, share)
+            result.extend(itertools.islice(itertools.cycle(taken), max(share, len(taken))))
+        return result
 
     @staticmethod
     def _take_covering_options(samples: list[tuple[dict, frozenset]], limit: int | None) -> list[dict]:

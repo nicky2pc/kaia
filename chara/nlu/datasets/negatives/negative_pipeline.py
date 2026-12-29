@@ -1,7 +1,7 @@
 import re
 from chara.common import Chara, CaseCollection
 from chara.common.llm import BulletPointDivider, LLMRequest
-from .negative_case import NegativeCase
+from .negative_case import NegativeCase, OptionNegativeCase
 
 
 # Small models number the phrases and add the translations: `15. Ich habe Hunger." (I'm hungry.)`
@@ -19,20 +19,34 @@ class NegativePipeline:
         text = _TRANSLATION.sub('', text)
         return text.strip().strip('"').strip()
 
-    def __call__(self, cases: list[NegativeCase]) -> list[str]:
+    def _generate(self, cases: list) -> CaseCollection:
+        """A case for each phrase"""
         request = (self.request
                    .edit()
                    .parse(self._strip, BulletPointDivider())
                    .assign('phrase')
                    .to_request())
         pipe = request.create_brainbox_pipeline()
-        result = Chara.call(pipe)(CaseCollection(cases))
+        return Chara.call(pipe)(CaseCollection(cases))
 
+    def __call__(self, cases: list[NegativeCase]) -> list[str]:
         seen = set()
         phrases = []
-        for case in result.successes:
+        for case in self._generate(cases).raise_if_all_errors().successes:
             text = case.phrase
             if text and text not in seen:
                 seen.add(text)
                 phrases.append(text)
         return phrases
+
+
+class OptionNegativePipeline(NegativePipeline):
+    """Phrases with an option of the commands that are none of these commands. The variable stands in the place of the option"""
+    def _strip(self, case: OptionNegativeCase, text: str) -> str:
+        text = super()._strip(case, text).replace('`', '').strip(' "“”„«»')
+        return re.sub(r'\{+[^{}]*\}+', case.variable, text)  # LLMs translate the name of the variable
+
+    def __call__(self, cases: list[OptionNegativeCase]) -> list[OptionNegativeCase]:
+        cases = self._generate(cases).raise_if_any_error().cases
+        # Small models forget the variable, or write it twice
+        return [case for case in cases if case.phrase.count(case.variable) == 1]
