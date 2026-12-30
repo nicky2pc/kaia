@@ -137,10 +137,9 @@ class TestbedTestCase(TestCase):
         latency = report.latency
         self.assertLessEqual(latency.recording_started, latency.recording_finished)
         self.assertLessEqual(latency.recording_finished, latency.stt_finished)
-        self.assertLessEqual(latency.stt_finished, latency.chroma_finished)
-        self.assertLessEqual(latency.chroma_finished, latency.decima_finished)
-        self.assertLessEqual(latency.decima_finished, latency.ner_finished)
-        self.assertLessEqual(latency.ner_finished, latency.emitted)
+        self.assertGreater(min(latency.chroma, latency.decima, latency.ner), 0)
+        of_jobs = timedelta(seconds=latency.chroma + latency.decima + latency.ner)
+        self.assertLessEqual(latency.stt_finished + of_jobs, latency.emitted)
 
     def test_everything_heard_is_reported(self):
         found = HeardOption('Todoroki', None, 0.99, 'Call', 'Todoraki', '')
@@ -158,7 +157,7 @@ class TestbedTestCase(TestCase):
         self.assertEqual('Call Todoraki', report.text)  # not the most probable text, but the one that is the command
         self.assertEqual((hearings, {}), (report.hearings, report.slots))
         self.assertEqual(f'{_label(CALL)} person=Todoroki', report.commands[0][0])
-        self.assertIsNone(report.latency.ner_finished)
+        self.assertIsNone(report.latency.ner)
 
     def test_recognized_speech_is_not_sent_again(self):
         messages = self.run_testbed(None, TextEvent('Call Naruto', file_id='recording.wav'))
@@ -233,20 +232,17 @@ class NLUReportTestCase(TestCase):
 
     def test_latency_to_str(self):
         t = datetime(2026, 11, 1, 12, 0, 0)
-        latency = NLULatency(
-            t, t + timedelta(seconds=2), t + timedelta(seconds=2.5),
-            t + timedelta(seconds=2.6), t + timedelta(seconds=2.7), t + timedelta(seconds=2.8), t + timedelta(seconds=3),
-        )
+        latency = NLULatency(t, t + timedelta(seconds=2), t + timedelta(seconds=2.5), 0.1, 0.05, 0.3, t + timedelta(seconds=3))
         self.assertEqual(
-            'latency: recorded 12:00:00.000-12:00:02.000 (2.00s) | stt +0.50s | chroma +0.10s | decima +0.20s'
-            ' | ner +0.30s | emitted +1.00s',
+            'latency: recorded 12:00:00.000-12:00:02.000 (2.00s) | stt +0.50s | chroma 0.10s | decima 0.05s'
+            ' | ner 0.30s | emitted +1.00s',
             latency.to_str(),
         )
 
     def test_latency_without_recording(self):
         t = datetime(2026, 11, 1, 12, 0, 0)
-        latency = NLULatency(stt_finished=t, chroma_finished=t + timedelta(seconds=0.1), emitted=t)
-        self.assertEqual('latency: chroma +0.10s', latency.to_str())
+        latency = NLULatency(stt_finished=t, chroma=0.1, emitted=t)
+        self.assertEqual('latency: chroma 0.10s', latency.to_str())
 
     def test_typed_text_request(self):
         event = TestbedService([]).on_typed_text(TextEvent('Call Naruto'))

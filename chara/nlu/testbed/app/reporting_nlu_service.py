@@ -31,15 +31,15 @@ def _delta(name: str, start: datetime | None, end: datetime | None) -> str | Non
 @dataclass
 class NLULatency:
     """
-    When each stage of the recognition of one text finished. The recording and the STT are the timestamps
-    of the avatar messages, Chroma, Decima and NER are the finish of their BrainBox jobs.
+    How long the recognition of one text took. The recording and the STT are the timestamps of the avatar messages,
+    Chroma, Decima and NER are the seconds of their BrainBox jobs.
     """
     recording_started: datetime | None = None
     recording_finished: datetime | None = None
     stt_finished: datetime | None = None
-    chroma_finished: datetime | None = None
-    decima_finished: datetime | None = None
-    ner_finished: datetime | None = None
+    chroma: float | None = None
+    decima: float | None = None
+    ner: float | None = None
     emitted: datetime | None = None
 
     @property
@@ -54,9 +54,8 @@ class NLULatency:
             duration = (self.recording_finished - self.recording_started).total_seconds()
             parts.append(f'recorded {_time(self.recording_started)}-{_time(self.recording_finished)} ({duration:.2f}s)')
         parts.append(_delta('stt', self.recording_finished, self.stt_finished))
-        parts.append(_delta('chroma', self.stt_finished, self.chroma_finished))
-        parts.append(_delta('decima', self.stt_finished, self.decima_finished))
-        parts.append(_delta('ner', self.stt_finished, self.ner_finished))
+        for name, seconds in (('chroma', self.chroma), ('decima', self.decima), ('ner', self.ner)):
+            parts.append(None if seconds is None else f'{name} {seconds:.2f}s')
         parts.append(_delta('emitted', self.recording_finished, self.emitted))
         return 'latency: ' + ' | '.join(part for part in parts if part is not None)
 
@@ -168,17 +167,15 @@ class ReportingNLUService(NLUService):
 
     def _latency(self, event: NLUTextEvent, recognition: RecognitionEvent) -> NLULatency:
         recording = _recording(event.file_id)
-        finished = {}
+        seconds = {}
         if self.brainbox_api is not None and len(self._jobs) > 0:
             for id, summary in zip(self._jobs, self.brainbox_api.jobs.get_job_summaries(self._jobs)):
                 stage = 'ner' if '.nlu-slots' in id else 'decima' if '.nlu-confirm' in id else 'chroma'
-                finished[stage] = max(_local(summary.finished_timestamp), finished.get(stage, datetime.min))
+                seconds[stage] = seconds.get(stage, 0) + (summary.finished_timestamp - summary.accepted_timestamp).total_seconds()
         return NLULatency(
             recording_started=self.recording_started.pop(recording, None),
             recording_finished=self.recording_finished.pop(recording, None),
             stt_finished=_local(event.envelop.timestamp),
-            chroma_finished=finished.get('chroma'),
-            decima_finished=finished.get('decima'),
-            ner_finished=finished.get('ner'),
+            **seconds,
             emitted=_local(recognition.envelop.timestamp),
         )
