@@ -11,7 +11,8 @@ from avatar.daemon import (
 )
 from avatar.daemon.streaming_stt_service import IntentSource
 from avatar.daemon.streaming_stt_service.nlu_hypotheses import (
-    Candidate, VoiceCommand, VoiceCommands, needs_option, option_variable, template_options, template_phrases, template_words,
+    Candidate, VoiceCommand, VoiceCommands, needs_option, option_variable, share_options, template_options, template_phrases,
+    template_words,
 )
 from avatar.daemon.streaming_stt_service.nlu_service import OPTION_COLLECTION
 from avatar.daemon.streaming_stt_service.nlu_slots import intent_label, NO_INTENT
@@ -456,6 +457,47 @@ class CommandsTestCase(TestCase):
             self.assertAlmostEqual(expected, Candidate(CALL_OLEG, probability, 1, '', '').confirmed(yes), 3)
 
 
+class SharedOptionsTestCase(TestCase):
+    def assertFound(self, expected: list[tuple], heard: HeardText):
+        found = [(option.word, round(option.confidence, 3), option.before, option.heard, option.after) for option in heard.found]
+        self.assertEqual(expected, found)
+
+    def test_option_of_another_text(self):
+        """It is less sure where it was not heard, by the probabilities of the two texts"""
+        english, russian = _heard('Call Lou, please.', probability=0.8), _heard('Кол Людмила плиз.', probability=0.2)
+        russian.found.append(HeardOption('Людмила', None, 0.9, 'Кол', 'Людмила', 'плиз'))
+        english, russian = share_options([english, russian])
+        self.assertFound([('Людмила', 0.692, 'Call', 'Lou', 'please')], english)  # the odds are 9 / 4
+        self.assertFound([('Людмила', 0.9, 'Кол', 'Людмила', 'плиз')], russian)
+
+    def test_text_that_is_less_probable(self):
+        """It makes nothing surer than it was"""
+        option = HeardOption('Lyudmila', None, 0.9, 'Call', 'Lumila', '')
+        _, russian = share_options([_heard('Call Lumila', option, probability=0.8), _heard('Кол Лу', probability=0.2)])
+        self.assertFound([('Lyudmila', 0.9, 'Кол', 'Лу', '')], russian)
+
+    def test_option_of_both_texts(self):
+        """The surest of the two, in its own place"""
+        sure, unsure = HeardOption('Oleg', None, 0.9, 'Call', 'Oleg', ''), HeardOption('Oleg', None, 0.3, '', 'Коллега', '')
+        texts = share_options([_heard('Call Oleg', sure, probability=0.5), _heard('Коллега', unsure, probability=0.5)])
+        self.assertFound([('Oleg', 0.9, 'Call', 'Oleg', '')], texts[0])
+        self.assertFound([('Oleg', 0.9, '', 'Коллега', '')], texts[1])
+
+    def test_no_such_place(self):
+        """Other words were heard around the option, or many more words instead of it"""
+        option = HeardOption('Oleg', None, 0.9, 'Call', 'Oleg', '')
+        for text in ('Коллега', 'Call all the good people'):
+            self.assertFound([], share_options([_heard('Call Oleg', option), _heard(text)])[1])
+
+    def test_only_what_the_recognizer_has_looked_for(self):
+        phrase = HeardOption(None, 'What is the date?', 0.9, '', 'Watt is the date', '')
+        option = HeardOption('Oleg', None, 0.9, 'Call', 'Oleg', '')
+        texts = [_heard('Watt is the date', phrase), _heard('Вот из зе дейт'), HeardText('Call Oleg', 1), _heard('Call Oleg', option)]
+        shared = share_options(texts)
+        self.assertEqual([[phrase], [], None, [option]], [text.found for text in shared])
+        self.assertEqual([], share_options([]))
+
+
 class ChromaMock(ISelfManagingDecider):
     """The scores of the texts. An unknown text is not like anything"""
     def __init__(self, scores: dict[str, dict[str, float]], fails: tuple[str | None, ...] = ()):
@@ -552,6 +594,13 @@ class NLUServiceFlowTestCase(TestCase):
         wake = _heard('Wake Lumila in 5 minutes', _word('Lyudmila', 0.99, 'Wake [Lumila] in 5 minutes'), probability=0.4)
         recognition = self.recognize(_heard('Вейк Люмила', probability=0.6), wake, slots={wake.text: '\ndelay: 5m'})
         self.assertCommand(WAKE, dict(person='L', delay=timedelta(minutes=5)), recognition)
+
+    def test_option_of_the_second_text(self):
+        """The command is known by one text, and its option by the other one"""
+        option = HeardOption('Людмила', None, 0.99, 'Кол', 'Людмила', '')
+        self.assertCommand(CALL, dict(person='L'), self.recognize(
+            HeardText('Call Lou', 0.7, ['en'], []), HeardText('Кол Людмила', 0.3, ['ru'], [option]),
+        ))
 
     def test_not_a_command(self):
         self.assertEqual('Cole Lumila', self.recognize(_heard('Cole Lumila')))

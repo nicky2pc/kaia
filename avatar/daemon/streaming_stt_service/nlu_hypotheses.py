@@ -1,7 +1,7 @@
 """Which command was said, by everything that may have been heard and by the scores that Chroma has given to it"""
 import re
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from math import exp
 from typing import Any, Iterable
 from grammatron import OptionsDub, Template, VariableDub
@@ -215,6 +215,36 @@ class VoiceCommands:
                 command = without_option(intent)
                 is_alien = command.is_listed and not _words(reading.option) <= self.words[intent]
                 yield command, weight(share * (WITH_ALIEN_OPTION if is_alien else 1), itself.scores[intent]), itself
+
+
+def share_options(hearings: list[HeardText]) -> list[HeardText]:
+    """
+    All the texts were heard in the same sound, so an option of one of them may have been said in the same place of the others:
+    "Call Lou" and "Кол Людмила" are "Call Lyudmila". Its odds are as many times less as its own text is less probable
+    """
+    return [
+        replace(heard, found=_with_others(heard, [other for other in hearings if other is not heard]))
+        if heard.found is not None else heard for heard in hearings
+    ]
+
+
+def _with_others(heard: HeardText, others: list[HeardText]) -> list[HeardOption]:
+    found = {(option.word, option.phrase): option for option in reversed(heard.found)}  # the surest of the same ones
+    words = re.findall(r"[\w'’-]+", heard.text)
+    for other in others:
+        for option in other.found or ():
+            if option.phrase is not None:
+                continue
+            odds = option.confidence / max(1 - option.confidence, 1e-15) * min(1, other.probability / max(heard.probability, 1e-15))
+            confidence, own = odds / (1 + odds), found.get((option.word, None))
+            if own is not None:
+                found[option.word, None] = replace(own, confidence=max(own.confidence, confidence))
+                continue
+            start, stop = len(option.before.split()), len(words) - len(option.after.split())
+            if 0 < stop - start <= len(option.heard.split()) + 1:
+                before, instead, after = (' '.join(part) for part in (words[:start], words[start:stop], words[stop:]))
+                found[option.word, None] = HeardOption(option.word, None, confidence, before, instead, after)
+    return sorted(found.values(), key=lambda option: -option.confidence)
 
 
 def _overlap(one: range, other: range) -> bool:

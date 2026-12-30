@@ -7,7 +7,7 @@ from ..common import message_handler, AvatarService
 from ..brainbox_service import BrainBoxService
 from ..stt_service import STTTrainingCommand, TemplatesRecognitionRequest, FreeSpeechRecognitionRequest, RecognitionEvent
 from ..stt_service.stt.free_speech_recognition import FreeSpeechPostprocessor
-from .nlu_hypotheses import Candidate, Hearing, VoiceCommands
+from .nlu_hypotheses import Candidate, Hearing, VoiceCommands, share_options
 from .nlu_slots import numbers_to_digits, text_to_slots, slots_to_values, intent_label, INTENT, NO_INTENT
 from .nlu_text_event import HeardText, NLUTextEvent
 
@@ -115,7 +115,7 @@ class NLUService(AvatarService):
     def interpret(self, event: NLUTextEvent) -> Meaning:
         commands = self.contexts[event.request.context]
         hearings = event.hearings if event.hearings is not None else [HeardText(event.text)]
-        meaning = Meaning([commands.read(heard) for heard in hearings if heard.text.strip() != ''])
+        meaning = Meaning([commands.read(heard) for heard in share_options(hearings) if heard.text.strip() != ''])
         if len(meaning.hearings) == 0:
             return meaning
         if self.intent_source == IntentSource.LORA:
