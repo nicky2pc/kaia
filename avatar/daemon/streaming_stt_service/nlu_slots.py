@@ -1,8 +1,8 @@
 """
 The text format of the slots model (the LoRA adapter of NLUService) and its conversion to template values.
 
-The model receives the recognized text and outputs, after a line break, the intent and then one `name: value`
-line per variable:
+The model receives the recognized text with the numbers in digits and outputs, after a line break, the intent and then
+one `name: value` line per variable:
 
     intent: TimerIntents.set_the_timer
     duration: 1h 30m
@@ -14,11 +14,13 @@ only the variables, with `-` for no variables; they are still read.
 """
 import re
 from datetime import timedelta
+from functools import lru_cache
 from typing import Any
 from grammatron import (
-    Template, LanguageDispatchDub, VariableDub, DubParameters, TimedeltaDub, CategoricalVariableDub,
+    Template, LanguageDispatchDub, VariableDub, DubParameters, TimedeltaDub, CategoricalVariableDub, CardinalDub,
 )
 from grammatron.dubs.implementation.int_dub import _IntDub
+from grammatron.grammars.grammar_setter import GrammarSetter
 
 EMPTY = '-'
 INTENT = 'intent'
@@ -44,6 +46,27 @@ def slots_to_text(slots: dict[str, str], intent: str | None = None) -> str:
 def no_command_text() -> str:
     """The model's output for a text that is not a command"""
     return f'\n{INTENT}: {NO_INTENT}'
+
+
+@lru_cache
+def _number_words() -> tuple[re.Pattern, dict[str, str]]:
+    """The numbers by their words, "zweiundzwanzig" or "двадцати двух". Without 1: "one" and "один" are not always a number"""
+    dub, digits = CardinalDub(2, 99), {}
+    for language in ('en', 'de', 'ru'):
+        parameters = DubParameters(language=language, grammar_rule=GrammarSetter.get_default_grammar_for_language(language))
+        for value in dub.get_values():
+            digits |= {words.lower().replace('-', ' '): str(value) for words in dub.value_to_all_strs(value, parameters)}
+    longest_first = '|'.join(words.replace(' ', '[ -]') for words in sorted(digits, key=len, reverse=True))
+    return re.compile(rf'(?<![\w-])(hundred (?:and )?|сто )?({longest_first})(?!\w)', re.IGNORECASE), digits
+
+
+def numbers_to_digits(text: str) -> str:
+    """
+    The input of the slots model: it copies digits without mistakes, but it may read "in Zehn Minuten" as 17 minutes.
+    "one hundred and twenty" stays as it is, "one hundred and 20" would be worse
+    """
+    pattern, digits = _number_words()
+    return pattern.sub(lambda found: found[0] if found[1] else digits[found[2].lower().replace('-', ' ')], text)
 
 
 def text_to_slots(text: str) -> dict[str, str] | None:
@@ -115,9 +138,23 @@ def _parse_value(dub, text: str):
             return None
         return value
     if isinstance(dub, CategoricalVariableDub):
-        wanted = text.lower()
+        wanted = numbers_to_digits(text).lower()
         for value in dub.get_values():
-            if any(s.lower() == wanted for s in dub.value_to_all_strs(value, DubParameters())):
+            if any(numbers_to_digits(s).lower() == wanted for s in dub.value_to_all_strs(value, DubParameters())):
                 return value
         return None
     return None
+
+
+def values_to_slots(template: Template, values: dict[str, Any]) -> dict[str, str]:
+    """The inverse of slots_to_values"""
+    variables, slots = template_variables(template), {}
+    for name, value in values.items():
+        dub = variables[name].dub
+        if isinstance(dub, TimedeltaDub):
+            slots[name] = timedelta_to_text(value)
+        elif isinstance(dub, _IntDub):
+            slots[name] = str(value)
+        else:
+            slots[name] = dub.to_str(value)
+    return slots

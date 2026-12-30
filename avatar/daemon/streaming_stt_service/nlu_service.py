@@ -8,7 +8,7 @@ from ..brainbox_service import BrainBoxService
 from ..stt_service import STTTrainingCommand, TemplatesRecognitionRequest, FreeSpeechRecognitionRequest, RecognitionEvent
 from ..stt_service.stt.free_speech_recognition import FreeSpeechPostprocessor
 from .nlu_hypotheses import Candidate, Hearing, VoiceCommands
-from .nlu_slots import text_to_slots, slots_to_values, intent_label, INTENT, NO_INTENT
+from .nlu_slots import numbers_to_digits, text_to_slots, slots_to_values, intent_label, INTENT, NO_INTENT
 from .nlu_text_event import HeardText, NLUTextEvent
 
 # The Chroma collection that names the command of an option. It has the phrases with ANY_OPTION instead of the options: "Call X" of
@@ -214,6 +214,7 @@ class NLUService(AvatarService):
 
     def _read_slots(self, event: NLUTextEvent, text: str, meaning: Meaning) -> tuple[str|None, dict[str, str]|None]:
         """The intent and the variables that the slots model has read in the text"""
+        text = numbers_to_digits(text)
         if text not in meaning.slots:
             task = (
                 LlamaLoraServer

@@ -2,7 +2,9 @@ from datetime import timedelta
 from enum import Enum
 from unittest import TestCase
 from grammatron import Template, VariableDub, TimedeltaDub, OrdinalDub, OptionsDub
-from avatar.daemon.streaming_stt_service.nlu_slots import slots_to_text, text_to_slots, slots_to_values
+from avatar.daemon.streaming_stt_service.nlu_slots import (
+    numbers_to_digits, slots_to_text, text_to_slots, slots_to_values, values_to_slots,
+)
 
 
 class Day(Enum):
@@ -34,8 +36,13 @@ class SlotsFormatTestCase(TestCase):
         self.assertIsNone(text_to_slots('set the timer for five minutes'))
 
     def test_values(self):
-        self.assertEqual(dict(duration=timedelta(hours=1, minutes=30)), slots_to_values(SET_TIMER, dict(duration='1h 30m')))
-        self.assertEqual(dict(index=3), slots_to_values(CANCEL_TIMER, dict(index='3')))
+        for template, slots, values in (
+            (SET_TIMER, dict(duration='1h 30m'), dict(duration=timedelta(hours=1, minutes=30))),
+            (CANCEL_TIMER, dict(index='3'), dict(index=3)),
+            (DATE, dict(delta='Tomorrow'), dict(delta=Day.Tomorrow)),
+        ):
+            self.assertEqual(values, slots_to_values(template, slots))
+            self.assertEqual(slots, values_to_slots(template, values))
         self.assertEqual(dict(delta=Day.Tomorrow), slots_to_values(DATE, dict(delta='tomorrow')))
         self.assertEqual(dict(character='Forest'), slots_to_values(CHARACTER, dict(character='forest')))
 
@@ -45,3 +52,21 @@ class SlotsFormatTestCase(TestCase):
         self.assertIsNone(slots_to_values(CANCEL_TIMER, dict(index='11')))
         self.assertIsNone(slots_to_values(CHARACTER, dict(character='Cliff')))
         self.assertIsNone(slots_to_values(CHARACTER, dict(dish='tea')))
+
+    def test_numbers_to_digits(self):
+        for text, expected in (
+            ('Erinnere mich in Zehn Minuten', 'Erinnere mich in 10 Minuten'),
+            ('Timer auf Fünfunddreißig Minuten', 'Timer auf 35 Minuten'),
+            ('Remind me in twenty-two minutes', 'Remind me in 22 minutes'),
+            ('Напомни через двадцать две минуты', 'Напомни через 22 минуты'),
+            ('one hundred and twenty-five minutes', 'one hundred and twenty-five minutes'),
+            ('просто двадцать минут', 'просто 20 минут'),
+            ('Remind me in 15 minutes', 'Remind me in 15 minutes'),
+            ('Tell me when the second one is ready', 'Tell me when the second one is ready'),
+            ('Often a tent', 'Often a tent'),
+        ):
+            self.assertEqual(expected, numbers_to_digits(text))
+
+    def test_option_with_number(self):
+        play = Template(f"Play {VariableDub('artist', OptionsDub(['Twenty One Pilots', 'Nena']))}")
+        self.assertEqual(dict(artist='Twenty One Pilots'), slots_to_values(play, dict(artist='21 Pilots')))
