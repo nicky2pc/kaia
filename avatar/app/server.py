@@ -4,11 +4,11 @@ from .messages import AvatarMessagingService, create_aliases, AvatarMessageRepos
 from ..messaging import AvatarClient, IMessage
 from foundation_kaia.marshalling.amenities import Storage, StaticFilesComponent
 from foundation_kaia.marshalling import ServiceComponent, IServer, WebAppEntryPoint, IComponent
-from brainbox.framework.common.streaming import StreamingStorage
 from pathlib import Path
 from fastapi import FastAPI
 from fastapi.responses import RedirectResponse, PlainTextResponse, HTMLResponse
 from .audio_dashboard import AudioDashboardComponent
+from .recording_storage import RecordingStorage
 
 @dataclass
 class AvatarServerSettings:
@@ -54,7 +54,7 @@ class AvatarServer(IServer):
 
         if self.settings.cache_folder is not None:
             service_components['cache'] = Storage(self.settings.cache_folder)
-            service_components['streaming'] = StreamingStorage(self.settings.cache_folder)
+            service_components['streaming'] = RecordingStorage(self.settings.cache_folder)
 
         if self.settings.resources_folder is not None:
             service_components['resources'] = Storage(self.settings.resources_folder)

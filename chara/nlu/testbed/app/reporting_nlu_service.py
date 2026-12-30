@@ -3,7 +3,7 @@ from datetime import datetime
 from typing import Any
 from brainbox import BrainBox
 from grammatron import Utterance
-from avatar.daemon import NLUService, NLUTextEvent, RecognitionEvent, BrainBoxService
+from avatar.daemon import NLUService, NLUTextEvent, RecognitionEvent, BrainBoxService, STTIntegrationService
 from avatar.daemon.common import IMessage, message_handler, SoundStreamingStartEvent, SoundStreamingEndEvent
 from avatar.daemon.streaming_stt_service.nlu_hypotheses import VoiceCommand
 from avatar.daemon.streaming_stt_service.nlu_service import Meaning
@@ -149,8 +149,12 @@ class ReportingNLUService(NLUService):
     def recognize(self, event: NLUTextEvent) -> tuple[RecognitionEvent | NLUReportEvent, ...]:
         self._meaning, self._jobs = Meaning([]), []
         recognition = super().recognize(event).ensure_envelop()
+        file_id, recording = event.file_id, _recording(event.file_id)
+        if recording in self.recording_started:
+            # The page plays and saves this copy: the recording itself has no length in its header
+            file_id = STTIntegrationService.get_fixed_file_id(recording)
         report = NLUReportEvent(
-            event.file_id,
+            file_id,
             self._meaning.text or event.text,
             event.hearings,
             [(_name(candidate.command), candidate.probability) for candidate in self._meaning.candidates],

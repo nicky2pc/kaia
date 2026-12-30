@@ -1,7 +1,9 @@
 import sys
+import time
 from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import TestCase
 import numpy as np
 import soundfile
@@ -9,7 +11,8 @@ from rapidfuzz.distance import Levenshtein
 import brainbox
 
 sys.path.insert(0, str(Path(brainbox.__file__).parent/'deciders'/'voice_analysis'/'gigaam'/'app'))
-from audio import LONGEST_PART, MELS, PAUSE, SAMPLE_RATE, WINDOW, log_mel, read_samples, split  # noqa: E402
+from audio import LONGEST_PART, MELS, PAUSE, SAMPLE_RATE, WINDOW, last_sound, log_mel, read_samples, split  # noqa: E402
+from pauses import DOUBTFUL_SOUND, LONGEST_RECORDING, SPEECH, recognize_in_pauses  # noqa: E402
 from spelling import (  # noqa: E402
     forms, has_foreign_letters, in_words, only_words, sound_spelling, spellings, to_other_script, with_digits,
 )
@@ -67,6 +70,30 @@ class AudioTestCase(TestCase):
         soundfile.write(file, np.stack([self.tone(1, sample_rate=44100), np.zeros(44100)], axis=1), 44100, format='WAV')
         np.testing.assert_allclose(self.tone(1) / 2, read_samples(file.getvalue()), atol=0.01)
 
+    def test_recording_that_is_not_finished(self):
+        """The page writes the header first, without the length"""
+        file = BytesIO()
+        soundfile.write(file, self.tone(1), SAMPLE_RATE, format='WAV', subtype='PCM_16')
+        finished = file.getvalue()
+        unfinished = finished[:4] + bytes(4) + finished[8:40] + bytes(4) + finished[44:]
+        for length, samples in ((44, 0), (45, 0), (44 + 2 * 100, 100), (len(finished), SAMPLE_RATE)):
+            for audio in (finished, unfinished):
+                np.testing.assert_allclose(self.tone(1)[:samples], read_samples(audio[:length]), atol=1e-4)
+
+    def test_last_sound(self):
+        noise = np.random.default_rng(0).normal(0, 0.005, 3 * SAMPLE_RATE).astype(np.float32)
+        speech = np.pad(self.tone(1), (SAMPLE_RATE, SAMPLE_RATE))
+        click = np.zeros(3 * SAMPLE_RATE)
+        click[SAMPLE_RATE // 2:][:3 * WINDOW] = 1
+        for samples, seconds in (
+            (np.zeros(0), 0), (np.zeros(10), 0), (np.zeros(SAMPLE_RATE), 0), (noise, 0), (speech, 2), (speech + noise, 2),
+            (speech / 10_000, 2), (speech[:SAMPLE_RATE * 3 // 2], 1.5), (speech / 20 + click, 2),
+        ):
+            for loudness in (SPEECH, DOUBTFUL_SOUND):
+                self.assertAlmostEqual(seconds, last_sound(samples, *loudness) / SAMPLE_RATE, delta=0.03)
+        self.assertEqual(0, last_sound(speech / 50 + noise, *SPEECH))
+        self.assertAlmostEqual(2, last_sound(speech / 50 + noise, *DOUBTFUL_SOUND) / SAMPLE_RATE, delta=0.03)
+
     def test_mel_energies(self):
         """One window, by the definition"""
         samples, n = np.random.default_rng(0).normal(size=WINDOW), np.arange(WINDOW)
@@ -98,6 +125,87 @@ class AudioTestCase(TestCase):
     def test_short_recording_is_not_cut(self):
         for length in (0, LONGEST_PART):
             self.assertEqual([length], [len(part) for part in split(np.zeros(length))])
+
+
+class PausesTestCase(TestCase):
+    def setUp(self):
+        self.begun, self.finished = [], []  # the seconds of each recognized part
+
+    def recognize(self, chunks, takes: float = 0) -> str:
+        def recognize(samples: np.ndarray, options: SimpleNamespace) -> str:
+            seconds, end = round(len(samples) / SAMPLE_RATE, 1), time.time() + takes
+            self.assertEqual(len(self.begun), len(self.finished))  # one at a time
+            self.begun.append(seconds)
+            while time.time() < end and not options.terminate:
+                time.sleep(0.001)
+            self.finished.append('stopped' if options.terminate else seconds)
+            return f'{self.finished[-1]} seconds'
+
+        return recognize_in_pauses(chunks, recognize, lambda: SimpleNamespace(terminate=False))
+
+    def chunks(self, *seconds: float, wait: float = 0.01, last: float = 0.1, noise: float = 0):
+        """
+        The speech and the pauses in turn, by 0.1 second, as the page sends them: the header is a chunk too.
+        `last` is how loud the last speech is
+        """
+        levels = [0 if i % 2 else 0.1 if i < (len(seconds) - 1) // 2 * 2 else last for i in range(len(seconds))]
+        samples = np.concatenate([np.full(round(length * SAMPLE_RATE), level) for length, level in zip(seconds, levels)])
+        samples += np.random.default_rng(0).normal(0, noise, len(samples))
+        file = BytesIO()
+        soundfile.write(file, samples, SAMPLE_RATE, format='WAV', subtype='PCM_16')
+        audio, step = file.getvalue(), SAMPLE_RATE // 10 * 2
+        for chunk in (audio[:44], *(audio[i:i + step] for i in range(44, len(audio), step))):
+            time.sleep(wait)
+            yield chunk
+
+    def test_answer_of_the_pause(self):
+        for takes in (0, 0.2):  # the second one is not ready when the recording ends
+            self.setUp()
+            self.assertEqual('1.2 seconds', self.recognize(self.chunks(1, 0.9), takes))
+            self.assertEqual([1.2], self.finished)
+
+    def test_speech_goes_on(self):
+        self.assertEqual('2.7 seconds', self.recognize(self.chunks(1, 0.5, 1, 0.9)))
+        self.assertEqual([1.2, 2.7], self.finished)
+
+    def test_quiet_end_in_a_noise(self):
+        self.assertEqual('1.8 seconds', self.recognize(self.chunks(1, 0.5, 0.1, 0.2, noise=0.02)))
+        self.assertEqual('3.0 seconds', self.recognize(self.chunks(1, 0.5, 0.6, 0.9, noise=0.02, last=0.04)))
+        self.assertEqual([1.2, 1.8, 1.2, 3.0], self.finished)
+
+    def test_useless_recognition_is_stopped(self):
+        self.assertEqual('2.4 seconds', self.recognize(self.chunks(1, 0.3, 0.9, 0.9), 0.3))
+        self.assertEqual(([1.2, 2.4], ['stopped', 2.4]), (self.begun, self.finished))
+        self.setUp()
+        self.assertEqual('1.8 seconds', self.recognize(self.chunks(1, 0.3, 0.5), 0.3))
+        self.assertEqual(([1.2, 1.8], ['stopped', 1.8]), (self.begun, self.finished))
+
+    def test_no_pause_at_the_end(self):
+        for seconds in ((1,), (1, 0.1)):
+            self.setUp()
+            self.assertEqual(f'{sum(seconds):.1f} seconds', self.recognize(self.chunks(*seconds)))
+            self.assertEqual(1, len(self.finished))
+
+    def test_silence(self):
+        for seconds in ((0,), (0, 1)):
+            self.setUp()
+            self.recognize(self.chunks(*seconds))
+            self.assertEqual([seconds[-1]], self.finished)
+
+    def test_long_recording_is_recognized_when_it_ends(self):
+        longest = LONGEST_RECORDING / SAMPLE_RATE
+        self.assertEqual(f'{longest + 2} seconds', self.recognize(self.chunks(longest + 1, 1, wait=0)))
+        self.assertEqual([longest + 2], self.finished)
+
+    def test_errors(self):
+        def broken_chunks():
+            yield from self.chunks(1, 0.9)
+            raise IOError('The recording was deleted')
+
+        with self.assertRaisesRegex(IOError, 'The recording was deleted'):
+            self.recognize(broken_chunks())
+        with self.assertRaises(ZeroDivisionError):
+            recognize_in_pauses(self.chunks(1, 0.9), lambda samples, options: 1 / 0, SimpleNamespace)
 
 
 class TransducerTestCase(TestCase):

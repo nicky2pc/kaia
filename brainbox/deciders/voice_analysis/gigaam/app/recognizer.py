@@ -3,9 +3,9 @@ from pathlib import Path
 import numpy as np
 import onnx
 from onnx import numpy_helper
-from onnxruntime import InferenceSession, SessionOptions
+from onnxruntime import InferenceSession, RunOptions, SessionOptions
 from sentencepiece import SentencePieceProcessor
-from audio import log_mel, read_samples, split
+from audio import log_mel, split
 from spelling import has_foreign_letters
 from transducer import Heard, TextScorer, Transducer
 from word_search import WordSearch
@@ -36,7 +36,10 @@ class GigaAMRecognizer:
         self.tokens = [self.tokenizer.id_to_piece(i) for i in range(self.tokenizer.get_piece_size())]
         self.word_search = WordSearch(self.tokenizer, self.transducer)
 
-    def recognize(self, audio: bytes, languages: list[str], words: list[str], phrases: dict[str, list[str]]) -> list[dict]:
+    def recognize(
+            self, samples: np.ndarray, languages: list[str], words: list[str], phrases: dict[str, list[str]],
+            options: RunOptions | None = None,
+    ) -> list[dict]:
         """See IGigaAM.transcribe"""
         unknown = [language for language in languages if language not in LANGUAGES]
         if len(unknown) > 0:
@@ -44,7 +47,7 @@ class GigaAMRecognizer:
         # An unclear short phrase would be written in the Georgian or Armenian letters
         forbidden = [i for i, token in enumerate(self.tokens) if has_foreign_letters(token, languages)]
         versions: dict[str, _Version] = {}
-        for language, *encoded in zip(languages, *(self._encode(part, languages) for part in split(read_samples(audio)))):
+        for language, *encoded in zip(languages, *(self._encode(part, languages, options) for part in split(samples))):
             parts = [self.transducer.recognize(frames, forbidden) for frames in encoded]
             text = ' '.join(' '.join(self.tokenizer.decode(part.text) for part in parts).split())
             version = versions.setdefault(text, _Version())
@@ -64,13 +67,13 @@ class GigaAMRecognizer:
             ) for (text, version), share in zip(ordered, shares)
         ]
 
-    def _encode(self, samples: np.ndarray, languages: list[str]) -> list[np.ndarray]:
+    def _encode(self, samples: np.ndarray, languages: list[str], options: RunOptions | None) -> list[np.ndarray]:
         """The frames of the encoder for each of the languages"""
         features = np.repeat(log_mel(samples)[None], len(languages), axis=0)
         encoded, lengths = self.encoder.run(['encoded', 'encoded_len'], dict(
             audio_signal=features, length=np.full(len(languages), features.shape[2]),
             language_vector=np.eye(LANGUAGE_SLOTS, dtype=np.float32)[[LANGUAGES.index(language) for language in languages]],
-        ))
+        ), options)
         return [frames[:, :length].T for frames, length in zip(encoded, lengths)]
 
 

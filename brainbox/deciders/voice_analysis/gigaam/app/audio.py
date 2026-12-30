@@ -11,12 +11,26 @@ LONGEST_PART, PAUSE = 30 * SAMPLE_RATE, SAMPLE_RATE // 5
 
 def read_samples(audio: bytes) -> np.ndarray:
     """One channel at `SAMPLE_RATE`"""
+    if audio[36:44] == b'data' + bytes(4):
+        # The header of a WAV that is still being recorded has no length yet
+        audio = audio[:40] + (len(audio) - 44).to_bytes(4, 'little') + audio[44:]
     samples, sample_rate = soundfile.read(BytesIO(audio), dtype='float32', always_2d=True)
     samples = samples.mean(axis=1)
     if sample_rate != SAMPLE_RATE and len(samples) > 0:
         length = round(len(samples) * SAMPLE_RATE / sample_rate)
         samples = np.fft.irfft(np.fft.rfft(samples), length) * (length / len(samples))
     return samples
+
+
+def last_sound(samples: np.ndarray, times_quietest: float, times_loudest: float) -> int:
+    """The end of the last sound that is so loud, compared both with the quietest place and with the loudest one. 0 if there is none"""
+    windows = samples[:len(samples) // WINDOW * WINDOW].reshape(-1, WINDOW)
+    if len(windows) == 0:
+        return 0
+    levels = np.sqrt((windows ** 2).mean(axis=1))
+    loudest = np.sort(levels)[-5:][0]  # a click is shorter than 5 windows
+    loud = np.flatnonzero(levels > max(times_quietest * levels.min(), times_loudest * loudest))
+    return (int(loud[-1]) + 1) * WINDOW if len(loud) > 0 else 0
 
 
 def split(samples: np.ndarray) -> list[np.ndarray]:

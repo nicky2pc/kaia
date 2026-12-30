@@ -1,5 +1,6 @@
+from typing import Iterable
 from foundation_kaia.marshalling import FileLike, service, JSON
-from foundation_kaia.brainbox_utils import brainbox_endpoint
+from foundation_kaia.brainbox_utils import brainbox_endpoint, brainbox_websocket
 
 
 @service
@@ -32,5 +33,20 @@ class IGigaAM:
           its other words also differ from the text: `Cool Lumila` for `Call *`. If it has no `*`, `word` is None;
         - `heard`: the part of the text where the word is, or the whole text, `before` and `after`: the rest of the text;
         - `confidence`: the probability that this was said, if anything of the lists was said here.
+        """
+        ...
+
+    @brainbox_websocket
+    def transcribe_stream(
+            self,
+            audio: Iterable[bytes] | FileLike,
+            languages: list[str] | None = None,
+            expected_words: list[str] | None = None,
+            expected_phrases: dict[str, list[str]] | None = None,
+            model: str | None = None,
+    ) -> JSON:
+        """
+        `transcribe` for a WAV that is still being recorded. Everything said so far is recognized in each pause of the speech, so
+        the answer is often ready when the recording ends.
         """
         ...

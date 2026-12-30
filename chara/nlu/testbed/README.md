@@ -6,7 +6,8 @@ how long it took, and the text that was heard. "Technical details" has the rest:
 ## How a recording becomes a command
 
 1. `GigaAM` writes the recording as a text in each language. It also looks for the options of the commands (names, rooms)
-   that sound like a part of the text, so a new name does not need any training.
+   that sound like a part of the text, so a new name does not need any training. It listens while you speak and works in the
+   pauses, so the text is there soon after you stop.
 2. `Chroma` compares the texts with the phrases of each command, and with the phrases that are not commands.
 3. `Decima` answers if the user really wants this command. "I called Anna" is not a request.
 4. The slots model reads the other variables, such as the number of minutes.

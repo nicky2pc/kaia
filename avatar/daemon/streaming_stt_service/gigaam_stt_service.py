@@ -1,6 +1,6 @@
 import traceback
 from brainbox.deciders import GigaAM
-from ..common import message_handler, AvatarService, State, SoundEvent
+from ..common import message_handler, AvatarService, State, SoundStreamingStartEvent
 from ..brainbox_service import BrainBoxService
 from ..stt_service import IRecognitionRequest, STTTrainingCommand, TemplatesRecognitionRequest, FreeSpeechRecognitionRequest
 from .nlu_hypotheses import VoiceCommands
@@ -9,8 +9,9 @@ from .nlu_text_event import HeardOption, HeardText, NLUTextEvent
 
 class GigaAMSTTService(AvatarService):
     """
-    Recognizes a recording when it ends. It gives the texts in all the languages, and the options and phrases of the commands
-    that sound like them: NLUService compares them all.
+    Recognizes a recording while it goes on: GigaAM listens to it in the pauses, and the result is there when the recording ends.
+    It gives the texts in all the languages, and the options and phrases of the commands that sound like them: NLUService
+    compares them all.
     """
     def __init__(self,
                  state: State,
@@ -38,7 +39,7 @@ class GigaAMSTTService(AvatarService):
         self.requested = message
 
     @message_handler.with_call(BrainBoxService.Command, BrainBoxService.Confirmation)
-    def transcribe(self, event: SoundEvent) -> NLUTextEvent:
+    def transcribe(self, event: SoundStreamingStartEvent) -> NLUTextEvent:
         request = self.default_request
         if self.requested is not None:
             request = self.requested
@@ -55,12 +56,15 @@ class GigaAMSTTService(AvatarService):
                 expected_phrases={phrase: list(options) for phrase, options in commands.phrases.items()},
             )
         task_id = event.file_id.split('.')[0] + '.gigaam'
-        task = GigaAM.new_task(id=task_id).transcribe(event.file_id, languages, model=self.model, **expected)
+        task = GigaAM.new_task(id=task_id).transcribe_stream(event.file_id, languages, model=self.model, **expected)
         try:
             result = self.client.run_synchronously(BrainBoxService.Command(task).as_reply_to(event), BrainBoxService.Confirmation)
             if result.result is None:
                 raise ValueError(f"Expected result, error\n{result.error}")
         except Exception:
+            # A cancelled recording is deleted while it is read, and the job fails: the request is still pending
+            if self.requested is None and request is not self.default_request:
+                self.requested = request
             return NLUTextEvent(event.file_id, None, request, traceback.format_exc())
         hearings = [HeardText(**heard) for heard in result.result]
         for hearing in hearings:

@@ -93,15 +93,15 @@ class GigaAMMock(ISelfManagingDecider):
     def get_name(self):
         return 'GigaAM'
 
-    def transcribe(self, file, languages: list[str] | None = None, expected_words: list[str] | None = None,
-                   expected_phrases: dict[str, list[str]] | None = None, model: str | None = None) -> list[dict]:
+    def transcribe_stream(self, audio, languages: list[str] | None = None, expected_words: list[str] | None = None,
+                          expected_phrases: dict[str, list[str]] | None = None, model: str | None = None) -> list[dict]:
         self.requests.append(dict(languages=languages, words=expected_words, phrases=expected_phrases, model=model))
-        if file == 'silence.wav':
+        if audio == 'silence.wav':
             return []
-        found = [dict(word=word, phrase=None, confidence=0.5, before='', heard=TEXTS[file], after='') for word in expected_words or []]
-        if file == 'long.wav':
+        found = [dict(word=word, phrase=None, confidence=0.5, before='', heard=TEXTS[audio], after='') for word in expected_words or []]
+        if audio == 'long.wav':
             found = None
-        return [dict(text=TEXTS[file], languages=languages, probability=1, found=found)]
+        return [dict(text=TEXTS[audio], languages=languages, probability=1, found=found)]
 
 
 class ChromaMock(ISelfManagingDecider):
@@ -225,7 +225,7 @@ class TranscriptionTestCase(TestCase):
             (TemplatesRecognitionRequest(), words, phrases),
             (TemplatesRecognitionRequest('Confirmation'), [], {'Yes': []}),
         ):
-            result = self.run_service(GigaAMSTTService(State(language='de')), training, request, SoundEvent('time.wav'))
+            result = self.run_service(GigaAMSTTService(State(language='de')), training, request, SoundStreamingStartEvent('time.wav'))
             self.assertEqual(('time.wav', 'What time is it', request, None), (result.file_id, result.text, result.request, result.error))
             self.assertEqual(words, [option.word for option in result.hearings[0].found])
             self.assertEqual(
@@ -239,24 +239,26 @@ class TranscriptionTestCase(TestCase):
             (FreeSpeechRecognitionRequest(), State(language=None), ['en', 'de', 'ru']),
         ):
             result = self.run_service(
-                GigaAMSTTService(state), STTTrainingCommand([IntentsPack(MAIN_CONTEXT, (DATE,))]), request, SoundEvent('free.wav')
+                GigaAMSTTService(state), STTTrainingCommand([IntentsPack(MAIN_CONTEXT, (DATE,))]), request,
+                SoundStreamingStartEvent('free.wav'),
             )
             self.assertEqual(('Hello there', request), (result.text, result.request))
             self.assertEqual(dict(languages=languages, words=None, phrases=None, model='multilingual'), self.gigaam.requests[-1])
 
     def test_gigaam_long_recording(self):
-        result = self.run_service(GigaAMSTTService(State()), SoundEvent('long.wav'))
+        result = self.run_service(GigaAMSTTService(State()), SoundStreamingStartEvent('long.wav'))
         self.assertEqual([HeardText(TEXTS['long.wav'], 1, ['en', 'de', 'ru'], None)], result.hearings)
 
     def test_gigaam_nothing_heard(self):
-        result = self.run_service(GigaAMSTTService(State()), SoundEvent('silence.wav'))
+        result = self.run_service(GigaAMSTTService(State()), SoundStreamingStartEvent('silence.wav'))
         self.assertEqual(('', [], None), (result.text, result.hearings, result.error))
 
-    def test_gigaam_error(self):
-        result = self.run_service(GigaAMSTTService(State()), FreeSpeechRecognitionRequest(), SoundEvent('unknown.wav'))
+    def test_gigaam_error_restores_the_request(self):
+        request = FreeSpeechRecognitionRequest()
+        result = self.run_service(GigaAMSTTService(State()), request, SoundStreamingStartEvent('cancelled.wav'))
         self.assertIsNone(result.text)
         self.assertIn('KeyError', result.error)
-        self.assertIsNone(self.service.requested)
+        self.assertEqual(request, self.service.requested)
 
 
 class NLUServiceTestCase(TestCase):

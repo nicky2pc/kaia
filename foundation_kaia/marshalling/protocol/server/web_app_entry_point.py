@@ -15,4 +15,6 @@ class WebAppEntryPoint:
     def run(self):
         for callable in self.daemon_threads:
             Thread(target=callable, daemon=True).start()
-        uvicorn.run(self.app, host=self.host, port=self.port, log_level='warning')
+        # The client of a websocket does not answer the pings while it is sending a stream, so with them the server
+        # would close each stream that is longer than 40 seconds
+        uvicorn.run(self.app, host=self.host, port=self.port, log_level='warning', ws_ping_interval=None)

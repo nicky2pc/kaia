@@ -3,7 +3,7 @@ import uuid
 from pathlib import Path
 from brainbox import BrainBox
 from grammatron import Template
-from avatar.daemon import BrainBoxService, InitializationEvent, SoundEvent, State
+from avatar.daemon import BrainBoxService, InitializationEvent, SoundStreamingStartEvent, State
 from avatar.messaging import AvatarClient, AvatarDaemon
 from avatar.messaging.processing.filters import ExceptionFilter, MessageFoundFilter, QueueEmptyFilter
 from kaia.app import KaiaApp
@@ -36,7 +36,7 @@ def evaluate_on_recordings(api: BrainBox.Api, templates: list[Template], folder:
             continue
         file_id = f'{uuid.uuid4()}.wav'  # the jobs of BrainBox are named after it, and each name can be used only once
         api.cache.upload(file_id, folder/recording['file'])
-        report = daemon.debug([SoundEvent(file_id)], [MessageFoundFilter(NLUReportEvent), ExceptionFilter()]).messages[-1]
+        report = daemon.debug([SoundStreamingStartEvent(file_id)], [MessageFoundFilter(NLUReportEvent), ExceptionFilter()]).messages[-1]
         if report.error is not None:
             raise ValueError(f"{recording['file']} is not recognized:\n{report.error}")
         expected = dict(intent=recording['intent'], values={name: str(value) for name, value in recording.get('values', {}).items()})

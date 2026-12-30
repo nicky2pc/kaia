@@ -68,9 +68,9 @@ class GigaAMMock(ISelfManagingDecider):
     def get_name(self):
         return 'GigaAM'
 
-    def transcribe(self, file, languages: list[str] | None = None, expected_words: list[str] | None = None,
-                   expected_phrases: dict[str, list[str]] | None = None, model: str | None = None) -> list[dict]:
-        text = self.api.cache.read(file).decode()
+    def transcribe_stream(self, audio, languages: list[str] | None = None, expected_words: list[str] | None = None,
+                          expected_phrases: dict[str, list[str]] | None = None, model: str | None = None) -> list[dict]:
+        text = self.api.cache.read(audio).decode()
         if text == 'broken':
             raise ValueError('This is not a recording')
         if text == 'Nice weather':
@@ -132,7 +132,9 @@ class TestbedTestCase(TestCase):
             SoundStreamingEndEvent('recording.wav', True),
             NLUTextEvent('recording.wav', 'Call Yuki', TemplatesRecognitionRequest()),
         )
-        latency = _last(messages, NLUReportEvent).latency
+        report = _last(messages, NLUReportEvent)
+        self.assertEqual('recording.fixed.wav', report.file_id)  # the page can play this one
+        latency = report.latency
         self.assertLessEqual(latency.recording_started, latency.recording_finished)
         self.assertLessEqual(latency.recording_finished, latency.stt_finished)
         self.assertLessEqual(latency.stt_finished, latency.chroma_finished)

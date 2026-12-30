@@ -52,7 +52,7 @@ class NluAvatarDaemonAppSettings(AvatarDaemonAppSettings):
         )
 
     def create_sound_event_to_stt_command(self, app: KaiaApp, state: State):
-        # GigaAM starts when the recording is finished, and a long one takes more than the default 5 seconds
+        # GigaAM recognizes a long recording only when it ends, and it takes more than the default 5 seconds
         return STTIntegrationService(app.brainbox_cache_folder, 16000, False, results_timeout_in_seconds=30)
 
 

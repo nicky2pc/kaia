@@ -66,6 +66,9 @@ class GigaAMController(DockerMarshallingController[GigaAMSettings]):
         phrases = {'Set a timer for *': ['5 minutes', '6 minutes'], 'Good night': []}
         yield SelfTestCase(GigaAM.new_task().transcribe(english, ['en'], expected_phrases=phrases), check_phrase)
 
+        chunks = [german.content[i:i + 9600] for i in range(0, len(german.content), 9600)]
+        yield SelfTestCase(GigaAM.new_task().transcribe_stream(chunks, ['en', 'de', 'ru']), check_languages)
+
 
 def _what_is_found(found: dict) -> tuple:
     return tuple(found[key] for key in ('word', 'phrase', 'before', 'heard', 'after'))
