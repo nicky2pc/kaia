@@ -76,6 +76,9 @@ class LlamaLoraServerService(ILlamaLoraServer):
             '--port', str(LLAMA_PORT),
             '--model', str(MODELS_FOLDER / self.model_id / 'model.gguf'),
             '--no-mmproj',
+            # By default there is a thread for each core, and they wait for each other after each step. If another program takes one of
+            # the cores, all of them wait for it, and a token may take a second instead of 20 ms. One is enough for a small model
+            '--threads', '1',
         ]
         for path in files.values():
             cmd.extend(['--lora', str(path)])
