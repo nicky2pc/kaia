@@ -739,6 +739,11 @@ class SpellingTestCase(TestCase):
             self.assertIn(expected, forms(word, heard), (word, heard))
         self.assertEqual(['Семен', 'Семену'], forms('Семен', 'Семену'))
 
+    def test_forms_of_a_name_with_letters_of_an_ending(self):
+        """Together with its last letters, a short ending looks like a longer one"""
+        for word, heard in (('Максим', 'Максиму'), ('Артем', 'Артему'), ('Салем', 'Салему'), ('Иерусалим', 'Иерусалиму')):
+            self.assertIn(heard, forms(word, heard))
+
     def test_forms_of_a_name_in_plural(self):
         for word, heard in (
                 ('блины', 'блинов'), ('пельмени', 'пельменей'), ('Мытищи', 'Мытищах'), ('Набережные Челны', 'Набережных Челнах'),

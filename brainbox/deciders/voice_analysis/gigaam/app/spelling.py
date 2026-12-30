@@ -108,9 +108,9 @@ def _with_ending_of(word: str, heard: str) -> list[str]:
         words += [f'{word[:i]}ё{word[i + 1:]}' for i, letter in enumerate(word) if letter in 'Ее']
     result = list(words)
     for listed_ending, heard_ending in _ENDINGS:
-        ending = heard_ending.search(heard)
-        if ending is not None:
-            result += [listed_ending.sub('', word) + ending.group() for word in words if listed_ending.search(word)]
+        # All of them: "Вадиму" may be "Вад" with "иму", or "Вадим" with "у"
+        for ending in [heard[i:] for i in range(len(heard)) if heard_ending.match(heard, i)]:
+            result += [listed_ending.sub('', word) + ending for word in words if listed_ending.search(word)]
     return result
 
 
