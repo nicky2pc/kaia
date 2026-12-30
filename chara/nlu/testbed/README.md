@@ -1,7 +1,7 @@
 # NLU testbed
 
-A page with a microphone and a chat, to try the commands of `intents.py`. Each phrase gets a report: what was heard,
-how probable the commands are, and how long it took.
+A page with a microphone and a chat, to try the commands of `intents.py`. Each phrase gets a card: the command with its values,
+how long it took, and the text that was heard. "Technical details" has the rest: all the texts and how probable the commands are.
 
 ## How a recording becomes a command
 
@@ -34,12 +34,17 @@ For Kaia itself, `kaia/run_nlu.py --generate` does it all: writes the phrases, t
 
 ## Your recordings
 
-The report in the chat ends with the name of the recording. Copy this file from `data/nlu-testbed/brainbox/cache` to
-`nlu_testbed/recordings` of the content folder, and add the right answer to `recordings.json` there:
+Press "Correct" or "Incorrect" on the card of a phrase. "No command" may be correct too. For a wrong answer you can also give the right one.
+The recording goes to `nlu_testbed/recordings` of the content folder, and the answer to `recordings.json` there:
 
 ```json
 [
-  {"file": "1.wav", "language": "en", "intent": "TestbedIntents.call", "values": {"person": "Naruto"}},
-  {"file": "2.wav", "language": "de", "intent": "none"}
+  {
+    "file": "1.wav", "intent": "TestbedIntents.call", "values": {"person": "Naruto"},
+    "recognized": {"text": "Coal Narota.", "intent": "none", "values": {}}
+  }
 ]
 ```
+
+`intent` is `none` if the phrase is not a command, and `null` if it was recognized wrong and you have not given the right answer.
+`run_evaluation.py` skips the latter. Add `"language": "en"` by hand to count the languages apart.

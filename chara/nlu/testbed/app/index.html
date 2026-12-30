@@ -74,6 +74,35 @@
     }
     #chat .chat-details { display: block; margin-top: 4px; font-size: 12px; opacity: 0.7; }
 
+    /* A recognition: the decision, what was heard, the feedback, the technical details */
+    .recognition { padding: 12px 14px; display: flex; flex-direction: column; gap: 6px; overflow-wrap: anywhere; }
+    .recognition .decision { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+    .recognition .command { font-size: 17px; font-weight: 600; letter-spacing: -0.01em; }
+    .recognition .command.none { color: var(--muted-foreground); }
+    .recognition .command.failed { color: var(--destructive); }
+    .recognition .seconds { flex-shrink: 0; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+    .recognition .values { display: flex; flex-wrap: wrap; gap: 2px 14px; font-size: 13px; }
+    .recognition .values:empty, .recognition .heard:empty { display: none; }
+    .recognition .label { color: var(--muted-foreground); }
+    .recognition .heard { font-size: 13px; color: var(--muted-foreground); }
+    .recognition .feedback, .recognition form { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; font-size: 13px; }
+    .recognition form { padding: 10px; border-radius: calc(var(--radius) - 2px); background: var(--muted); }
+    .recognition [hidden] { display: none; }
+    .recognition .status { color: var(--muted-foreground); }
+    .recognition .status.failed { color: var(--destructive); }
+    .recognition details { font-size: 13px; color: var(--muted-foreground); }
+    .recognition summary { width: fit-content; cursor: pointer; }
+    .recognition pre {
+      margin: 6px 0 0; padding: 10px 12px; border-radius: calc(var(--radius) - 2px); background: var(--muted); color: var(--foreground);
+      font: 12.5px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre-wrap;
+    }
+    .recognition select, .recognition input {
+      height: 30px; min-width: 0; max-width: 100%; padding: 0 8px; background: var(--card); color: inherit;
+      border: 1px solid var(--border); border-radius: 6px; font: inherit;
+    }
+    .recognition label { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+    .recognition input { width: 150px; }
+
     #composer { display: flex; align-items: flex-end; gap: 8px; padding: 8px; }
     #text {
       flex: 1; min-width: 0; resize: none; height: 40px; max-height: 120px;
@@ -94,6 +123,8 @@
     .btn-outline { background: transparent; color: var(--foreground); border: 1px solid var(--border); }
     .btn-outline:hover { background: var(--accent); }
     .btn-icon { width: 40px; padding: 0; }
+    .btn-small { height: 30px; padding: 0 10px; border-radius: 6px; font-size: 13px; }
+    .btn[aria-pressed=true] { background: var(--accent); border-color: var(--ring); }
     .btn svg { width: 16px; height: 16px; }
 
     /* The microphone is open or recording */
@@ -155,6 +186,26 @@
   </div>
   <div id="debug-div"></div>
 
+  <template id="recognition">
+    <article class="recognition card">
+      <div class="decision"><span class="command"></span><span class="seconds" title="Time to the decision"></span></div>
+      <div class="values"></div>
+      <div class="heard"></div>
+      <div class="feedback">
+        <button type="button" class="btn btn-outline btn-small correct" aria-pressed="false">Correct</button>
+        <button type="button" class="btn btn-outline btn-small incorrect" aria-pressed="false">Incorrect</button>
+        <button type="button" class="btn btn-outline btn-small play">Play</button>
+        <span class="status" role="status"></span>
+      </div>
+      <form hidden>
+        <label><span class="label">Should be</span><select name="intent"></select></label>
+        <span class="fields" style="display: contents"></span>
+        <button class="btn btn-primary btn-small">Save</button>
+      </form>
+      <details><summary>Technical details</summary><pre></pre></details>
+    </article>
+  </template>
+
   <script type="module">
     const v = Math.random().toString(36).slice(2);
     const { AvatarClient, Dispatcher, ChatCommandHandler, TextInputHandler, Microphone, FakeMicrophone, MicController,
@@ -175,6 +226,108 @@
     const sendButton = document.getElementById('send');
     new ChatCommandHandler({ dispatcher, container: chatDiv, baseUrl, enableDragScrolling: false });
     new TextInputHandler({ input: textInput, button: sendButton, client });
+
+    // {intent: {variable: options}}, empty if the testbed takes no feedback
+    let commands = {};
+    const cards = new Map();
+    const FEEDBACK = 'chara.nlu.testbed.app.feedback_service.FeedbackEvent';
+
+    dispatcher.subscribe('.FeedbackCommandsEvent', async (msg) => { commands = msg.payload.commands; });
+    dispatcher.subscribe('.FeedbackSavedEvent', async (msg) => { cards.get(msg.payload.file_id)?.onSaved(msg.payload); });
+    dispatcher.subscribe('.RecognitionCard', async (msg) => {
+      chatDiv.append(recognitionCard(msg.payload));
+      chatDiv.scrollTop = chatDiv.scrollHeight;
+    });
+
+    function pair(name, value) {
+      const span = document.createElement('span'), label = document.createElement('span');
+      label.className = 'label';
+      label.textContent = name + ' ';
+      span.append(label, value);
+      return span;
+    }
+
+    function recognitionCard(card) {
+      const element = document.getElementById('recognition').content.firstElementChild.cloneNode(true);
+      const $ = (selector) => element.querySelector(selector);
+      $('.command').textContent = card.command ?? (card.has_error ? 'Error' : 'No command');
+      $('.command').classList.toggle('none', card.command === null && !card.has_error);
+      $('.command').classList.toggle('failed', card.has_error);
+      $('.seconds').textContent = card.seconds === null ? '' : `${card.seconds.toFixed(1)} s`;
+      if (card.intent !== null) {
+        const values = Object.entries(card.values).map(([name, value]) => pair(name, value));
+        $('.values').append(pair('command', card.intent), ...values);
+      }
+      // A typed text is already in the chat
+      if (card.is_recording) $('.heard').textContent = card.heard ? `Heard: ${card.heard}` : card.has_error ? '' : 'Nothing was heard';
+      $('pre').textContent = card.details;
+      // The details stay open or closed for the next cards too
+      $('details').open = localStorage.getItem('details') === 'open';
+      $('summary').addEventListener('click', () => localStorage.setItem('details', $('details').open ? 'closed' : 'open'));
+      const canRate = card.is_recording && !card.has_error && Object.keys(commands).length > 0;
+      $('.feedback').hidden = !canRate;
+      if (canRate) addFeedback(card, $);
+      return element;
+    }
+
+    function addFeedback(card, $) {
+      const form = $('form'), select = form.elements.intent, fields = $('.fields'), status = $('.status');
+      select.append(new Option('not specified', ''), new Option('no command', 'none'));
+      select.append(...Object.keys(commands).map(intent => new Option(intent)));
+      select.value = card.intent ?? '';
+
+      const showFields = () => {
+        fields.replaceChildren(...Object.entries(commands[select.value] ?? {}).map(([name, options]) => {
+          const label = pair(name, ''), input = document.createElement('input');
+          input.name = name;
+          input.autocomplete = 'off';
+          input.value = select.value === card.intent ? card.values[name] ?? '' : '';
+          const field = document.createElement('label');
+          field.append(...label.childNodes, input);
+          if (options.length > 0) {
+            const list = document.createElement('datalist');
+            list.id = `${card.file_id}-${name}`;
+            list.append(...options.map(option => new Option(option)));
+            input.setAttribute('list', list.id);
+            field.append(list);
+          }
+          return field;
+        }));
+      };
+      select.addEventListener('change', showFields);
+      showFields();
+
+      const send = (isRight, answer) => {
+        $('.correct').setAttribute('aria-pressed', isRight);
+        $('.incorrect').setAttribute('aria-pressed', !isRight);
+        status.textContent = '';
+        dispatcher.push(new Message(FEEDBACK, new Envelop(), { file_id: card.file_id, is_right: isRight, ...answer }));
+      };
+      $('.correct').addEventListener('click', () => { form.hidden = true; send(true); });
+      $('.incorrect').addEventListener('click', () => {
+        // The second click only opens and closes the correction
+        const isRated = $('.incorrect').getAttribute('aria-pressed') === 'true';
+        form.hidden = isRated && !form.hidden;
+        if (!isRated) send(false);
+      });
+      form.addEventListener('submit', (e) => {
+        e.preventDefault();
+        const values = [...fields.querySelectorAll('input')].map(input => [input.name, input.value.trim()]);
+        send(false, { intent: select.value || null, values: Object.fromEntries(values.filter(([, value]) => value !== '')) });
+      });
+      $('.play').addEventListener('click', () => new Audio(`${baseUrl}/cache/open/${encodeURIComponent(card.file_id)}`).play());
+
+      cards.set(card.file_id, {
+        onSaved({ intent, values, error }) {
+          const command = intent === 'none' ? 'no command' : intent;
+          const answer = [command, ...Object.entries(values).map(value => value.join(' '))].join(', ');
+          status.textContent = error ?? (intent === null ? 'Saved, the right answer is optional' : `Saved: ${answer}`);
+          status.classList.toggle('failed', error !== null);
+          if (error === null && intent !== null) form.hidden = true;
+        },
+      });
+    }
+
     new AudioController({ dispatcher, baseUrl, silent: fakeMic });
 
     const debugViewController = new DebugViewController(document.getElementById('debug-settings-btn'), document.getElementById('debug-div'));

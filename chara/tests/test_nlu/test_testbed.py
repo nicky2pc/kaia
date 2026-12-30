@@ -11,19 +11,20 @@ from unittest import TestCase
 import numpy as np
 from brainbox import BrainBox, ISelfManagingDecider
 from brainbox.deciders import Collector
-from grammatron import Utterance
+from grammatron import Template, Utterance
 from avatar.daemon import (
     BrainBoxService, ChatCommand, InitializationEvent, TextEvent, NLUTextEvent, RecognitionEvent, STTTrainingCommand,
     TemplatesRecognitionRequest, State, SoundEvent, StreamingSTTService, WhisperKenLMSTTService, GigaAMSTTService,
     IntentsPack, MAIN_CONTEXT,
 )
-from avatar.daemon.common import TickEvent, SoundStreamingStartEvent, SoundStreamingEndEvent
+from avatar.daemon.common import SoundStreamingStartEvent, SoundStreamingEndEvent
 from avatar.daemon.streaming_stt_service.nlu_text_event import HeardOption, HeardText
 from avatar.messaging import AvatarDaemon, AvatarClient
 from avatar.messaging.processing.filters import IProcessingFilter, ExceptionFilter, MaxTimeFilter
 from chara.nlu.testbed import (
     TestbedIntents, TestbedService, TestbedChatService, ReportingNLUService, NLUReportEvent,
     SilenceSkippingWhisperKenLMSTTService, loudest_window_level, TestbedDaemonSettings, Stt, NLULatency, evaluate_on_recordings,
+    RecognitionCard, FeedbackService, FeedbackEvent,
 )
 
 CALL = TestbedIntents.call
@@ -77,10 +78,10 @@ class GigaAMMock(ISelfManagingDecider):
         return [dict(text=text, languages=languages, probability=1, found=None)]
 
 
-class ReportInChatFilter(IProcessingFilter):
-    """The queue is empty while BrainBoxService is working, so the daemon must wait for the report itself"""
+class CardFilter(IProcessingFilter):
+    """The queue is empty while BrainBoxService is working, so the daemon must wait for the card itself"""
     def should_stop_on_queue(self, messages):
-        return any(isinstance(m, ChatCommand) and m.type == ChatCommand.MessageType.system for m in messages)
+        return any(isinstance(m, RecognitionCard) for m in messages)
 
 
 class TestbedTestCase(TestCase):
@@ -115,14 +116,13 @@ class TestbedTestCase(TestCase):
         self.assertEqual({'person': 'Naruto'}, report.recognition.value)
         self.assertEqual(report.file_id, _last(messages, RecognitionEvent).file_id)
 
-    def test_report_is_shown_in_chat(self):
-        messages = self.run_testbed(ReportInChatFilter(), TextEvent('Call Naruto'))
-        self.assertIn('recognized: TestbedIntents.call', _last(messages, ChatCommand).text)
-
-    def test_typed_text_comes_before_its_report(self):
-        messages = self.run_testbed(ReportInChatFilter(), TextEvent('Call Naruto'))
-        chat = [m for m in messages if isinstance(m, ChatCommand)]
-        self.assertEqual([ChatCommand.MessageType.from_user, ChatCommand.MessageType.system], [m.type for m in chat])
+    def test_typed_text_comes_before_its_card(self):
+        messages = self.run_testbed(CardFilter(), TextEvent('Call Naruto'))
+        text, card = [m for m in messages if isinstance(m, (ChatCommand, RecognitionCard))]
+        self.assertEqual((ChatCommand.MessageType.from_user, 'Call Naruto.'), (text.type, text.text))
+        self.assertEqual(('Call Naruto', _label(CALL), {'person': 'Naruto'}), (card.command, card.intent, card.values))
+        self.assertFalse(card.is_recording)
+        self.assertGreater(card.seconds, 0)
 
     def test_latency_of_recording(self):
         messages = self.run_testbed(
@@ -184,12 +184,16 @@ class EvaluationTestCase(TestCase):
             for _ in range(2):  # BrainBox remembers the jobs of the first time
                 results = evaluate_on_recordings(api, TestbedIntents.get_templates(), Path(folder))
                 self.assertEqual([True, False, True, False], [result['is_right'] for result in results])
+            recordings = [dict(file='Call Naruto.wav', **call), dict(file='Call Kagami.wav', intent=None)]
+            (Path(folder)/'recordings.json').write_text(json.dumps(recordings), encoding='utf-8')
+            self.assertEqual(1, len(evaluate_on_recordings(api, TestbedIntents.get_templates(), Path(folder))))
             (Path(folder)/'recordings.json').write_text(json.dumps([dict(file='broken.wav', language='en', intent='none')]))
             (Path(folder)/'broken.wav').write_bytes(b'broken')
             with self.assertRaisesRegex(ValueError, 'broken.wav is not recognized'):
                 evaluate_on_recordings(api, TestbedIntents.get_templates(), Path(folder))
         self.assertTrue(output.getvalue().startswith("Call Kagami.wav: expected TestbedIntents.call {'person': 'Naruto'}\ntext: Call Kagami\n"))
-        self.assertTrue(output.getvalue().endswith('de: 0 of 1 are right\nen: 2 of 3 are right\n'))
+        self.assertIn('de: 0 of 1 are right\nen: 2 of 3 are right\nall: 2 of 4 are right\n', output.getvalue())
+        self.assertTrue(output.getvalue().endswith('all: 1 of 1 are right\n1 more without the right answer\n'))
 
 
 class NLUReportTestCase(TestCase):
@@ -268,30 +272,34 @@ def _report(file_id: str, text: str) -> NLUReportEvent:
 
 
 class TestbedChatServiceTestCase(TestCase):
-    def test_report_of_recording_waits_for_its_text(self):
-        service = TestbedChatService()
-        self.assertEqual((), service.on_report(_report('recording.wav', 'Позвони Наруто')))
-        message, report = service.on_event(TextEvent(CALL.utter(dict(person='Naruto')), file_id='recording.wav'))
-        self.assertEqual(ChatCommand.MessageType.from_user, message.type)
-        self.assertEqual('Позвони Наруто', message.text)
-        self.assertEqual(ChatCommand.MessageType.system, report.type)
-        self.assertIn("recognized: TestbedIntents.call {'person': 'Naruto'}", report.text)
-        self.assertTrue(report.text.endswith('\nrecording: recording.wav'))
-        self.assertEqual({}, service.held_reports)
+    def test_card_of_recording(self):
+        t = datetime(2026, 11, 1, 12, 0, 0)
+        report = _report('recording.wav', 'Coal Narota')
+        report.latency = NLULatency(t, t + timedelta(seconds=2), t + timedelta(seconds=2.5), emitted=t + timedelta(seconds=3))
+        details = report.to_str() + '\nrecording: recording.wav'
+        self.assertEqual(
+            RecognitionCard(
+                'recording.wav', True, 'Call Naruto', 'TestbedIntents.call', {'person': 'Naruto'}, 'Coal Narota', 1.0, False, details,
+            ),
+            TestbedChatService().on_report(report),
+        )
+        self.assertIsNone(TestbedChatService().on_event(TextEvent(report.recognition, file_id='recording.fixed.wav')))
 
-    def test_text_of_recording_waits_for_its_report(self):
-        service = TestbedChatService()
-        self.assertEqual((), service.on_event(TextEvent(CALL.utter(dict(person='Naruto')), file_id='recording.fixed.wav')))
-        message, report = service.on_report(_report('recording.wav', 'Позвони Наруто'))
-        self.assertEqual('Позвони Наруто', message.text)
-        self.assertIn("recognized: TestbedIntents.call {'person': 'Naruto'}", report.text)
-        self.assertEqual({}, service.held_texts)
+    def test_no_command(self):
+        for recognition, error in (('Pass the salt', None), (None, 'Traceback')):
+            card = TestbedChatService().on_report(NLUReportEvent('recording.wav', 'Pass the salt', None, [], {}, recognition, error))
+            self.assertEqual((None, None, error is not None), (card.command, card.intent, card.has_error))
 
-    def test_streamed_recording_and_its_fixed_copy_are_paired(self):
-        service = TestbedChatService()
-        service.on_report(_report('recording.wav', 'Позвони Наруто'))
-        message, report = service.on_event(TextEvent(CALL.utter(dict(person='Naruto')), file_id='recording.fixed.wav'))
-        self.assertEqual('Позвони Наруто', message.text)
+    def test_values_are_in_words_of_the_template(self):
+        report = _report('recording.wav', 'Stop the fifth')
+        report.recognition = TestbedIntents.stop_alarm.utter(dict(index=5))
+        card = TestbedChatService().on_report(report)
+        self.assertEqual(('Stop the 5th alarm', {'index': '5'}), (card.command, card.values))
+
+    def test_command_without_english(self):
+        report = _report('recording.wav', 'Включи свет')
+        report.recognition = Template(ru='Включи свет').with_name('Intents.light').utter()
+        self.assertEqual('Включи свет', TestbedChatService().on_report(report).command)
 
     def test_languages_of_recording_are_shown(self):
         events = [
@@ -299,55 +307,76 @@ class TestbedChatServiceTestCase(TestCase):
             dict(text='pozvoni naruto', confidence=0.95, is_final=True, stream='en'),
             dict(text='', confidence=1.0, is_final=True, stream='de'),
         ]
-        line = "languages: ru 0.990 'Позвони Наруто' (chosen) | en 0.950 'pozvoni naruto' | de nothing\ntext:"
         with tempfile.TemporaryDirectory() as folder:
             name = 'recording.nemotron-stream.nemotron.transcribe_stream_languages.1.jsonl'
             (Path(folder)/name).write_text('\n'.join(json.dumps(e) for e in events))
             service = TestbedChatService(Path(folder))
-            service.on_report(_report('recording.wav', 'Позвони Наруто'))
-            message, report = service.on_event(TextEvent(CALL.utter(dict(person='Naruto')), file_id='recording.fixed.wav'))
-            self.assertTrue(report.text.startswith(line))
-            service.on_event(TextEvent(CALL.utter(dict(person='Naruto')), file_id='recording.fixed.wav'))
-            message, report = service.on_report(_report('recording.wav', 'Позвони Наруто'))
-            self.assertTrue(report.text.startswith(line))
-            (report,) = service.on_report(_report('recording.wav', ''))
-            self.assertTrue(report.text.startswith("languages: ru 0.990 'Позвони Наруто' | en 0.950 'pozvoni naruto' | de nothing\ntext:"))
-            (report,) = service.on_report(_report('typed-1', 'Call Naruto'))
-            self.assertTrue(report.text.startswith('text:'))
-
-    def test_report_of_typed_text_is_shown_at_once(self):
-        (command,) = TestbedChatService().on_report(_report('typed-1', 'Call Naruto'))
-        self.assertEqual(ChatCommand.MessageType.system, command.type)
-
-    def test_typed_text_is_shown_at_once(self):
-        (message,) = TestbedChatService().on_event(TextEvent('Call Naruto'))
-        self.assertEqual(ChatCommand.MessageType.from_user, message.type)
-
-    def test_empty_recording_is_shown_at_once(self):
-        service = TestbedChatService()
-        (command,) = service.on_report(_report('recording.wav', ''))
-        self.assertEqual(ChatCommand.MessageType.system, command.type)
-        self.assertEqual({}, service.held_reports)
-
-    def test_report_without_text_is_shown_after_a_while(self):
-        service = TestbedChatService()
-        service.on_report(_report('recording.wav', 'Позвони Наруто'))
-        self.assertEqual((), service.on_tick(TickEvent(datetime.now())))
-        (report,) = service.on_tick(TickEvent(datetime.now() + timedelta(seconds=10)))
-        self.assertEqual(ChatCommand.MessageType.system, report.type)
-        self.assertEqual({}, service.held_reports)
-
-    def test_text_without_report_is_shown_after_a_while(self):
-        service = TestbedChatService()
-        service.on_event(TextEvent('Hello', file_id='recording.fixed.wav'))
-        self.assertEqual((), service.on_tick(TickEvent(datetime.now())))
-        (message,) = service.on_tick(TickEvent(datetime.now() + timedelta(seconds=10)))
-        self.assertEqual(ChatCommand.MessageType.from_user, message.type)
-        self.assertEqual({}, service.held_texts)
+            for file_id, text, expected in (
+                ('recording.wav', 'Позвони Наруто',
+                 "languages: ru 0.990 'Позвони Наруто' (chosen) | en 0.950 'pozvoni naruto' | de nothing\ntext:"),
+                ('recording.wav', '', "languages: ru 0.990 'Позвони Наруто' | en 0.950 'pozvoni naruto' | de nothing\ntext:"),
+                ('typed-1', 'Call Naruto', 'text:'),
+            ):
+                self.assertTrue(service.on_report(_report(file_id, text)).details.startswith(expected))
 
     def test_empty_typed_text_is_ignored(self):
         self.assertIsNone(TestbedService([]).on_typed_text(TextEvent('  ')))
-        self.assertEqual((), TestbedChatService().on_event(TextEvent('')))
+        self.assertIsNone(TestbedChatService().on_event(TextEvent('')))
+
+
+class FeedbackServiceTestCase(TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.cache, self.folder = Path(folder.name)/'cache', Path(folder.name)/'recordings'
+        self.cache.mkdir()
+        self.service = FeedbackService(TestbedIntents.get_templates(), self.cache, self.folder)
+        for file_id in ('1.wav', '2.wav'):
+            (self.cache/file_id).write_text(file_id)
+            self.service.on_report(_report(file_id, 'Coal Narota'))
+
+    def send(self, *args, **kwargs):
+        return self.service.on_feedback(FeedbackEvent(*args, **kwargs)).error
+
+    def answers(self):
+        rows = json.loads((self.folder/'recordings.json').read_text(encoding='utf-8'))
+        return [(row['file'], row['intent'], row['values']) for row in rows]
+
+    def test_commands(self):
+        commands = self.service.on_initialization(InitializationEvent()).commands
+        self.assertEqual(len(TestbedIntents.get_templates()), len(commands))
+        self.assertEqual({}, commands['TestbedIntents.weather'])
+        self.assertIn('Kagami', commands['TestbedIntents.call']['person'])
+        self.assertEqual({'minutes': []}, commands['TestbedIntents.remind'])
+
+    def test_right_answer(self):
+        self.assertIsNone(self.send('1.wav', True))
+        call = dict(intent='TestbedIntents.call', values=dict(person='Naruto'))
+        self.assertEqual(
+            [dict(file='1.wav', **call, recognized=dict(text='Coal Narota', **call))],
+            json.loads((self.folder/'recordings.json').read_text(encoding='utf-8')),
+        )
+        self.assertEqual('1.wav', (self.folder/'1.wav').read_text())
+
+    def test_last_feedback_is_kept(self):
+        self.send('1.wav', True)
+        self.send('2.wav', False)
+        self.assertEqual([('1.wav', 'TestbedIntents.call', {'person': 'Naruto'}), ('2.wav', None, {})], self.answers())
+        self.assertIsNone(self.send('1.wav', False, 'TestbedIntents.remind', {'minutes': '15'}))
+        self.assertIsNone(self.send('2.wav', False, 'none'))
+        self.assertEqual([('1.wav', 'TestbedIntents.remind', {'minutes': '15'}), ('2.wav', 'none', {})], self.answers())
+
+    def test_impossible_correction_is_not_saved(self):
+        self.send('1.wav', True)
+        for intent, values in (
+            ('TestbedIntents.call', {'person': 'Nobody'}),
+            ('TestbedIntents.call', {}),
+            ('TestbedIntents.remind', {'minutes': '90'}),
+            ('TestbedIntents.weather', {'person': 'Naruto'}),
+            ('TestbedIntents.call', {'person': 'Naruto'}),  # the same as recognized
+        ):
+            self.assertIsNotNone(self.send('1.wav', False, intent, values))
+        self.assertEqual([('1.wav', 'TestbedIntents.call', {'person': 'Naruto'})], self.answers())
 
 
 def _write_wav(path: Path, samples: np.ndarray):

@@ -16,6 +16,7 @@ from chara.nlu.scripts import deploy_ultimate_nlu
 from kaia.app import KaiaAppSettings, AvatarDaemonAppSettings, KaiaApp
 from .reporting_nlu_service import ReportingNLUService
 from .testbed_service import TestbedService, TestbedChatService
+from .feedback_service import FeedbackService
 from .silence_skipping_stt_service import SilenceSkippingWhisperKenLMSTTService
 
 
@@ -36,6 +37,7 @@ class TestbedDaemonSettings(AvatarDaemonAppSettings):
     templates: list[Template] = field(default_factory=list)
     stt: str = Stt.NEMOTRON
     intent_source: str = IntentSource.CHROMA
+    recordings_folder: Path | None = None  # for the recordings with the feedback of the user, no feedback if None
 
     def create_stt_service(self, app: KaiaApp, state: State):
         if self.stt == Stt.NEMOTRON:
@@ -60,6 +62,11 @@ class TestbedDaemonSettings(AvatarDaemonAppSettings):
 
     def create_chat_service(self, app: KaiaApp, state: State):
         return TestbedChatService(app.brainbox_cache_folder)
+
+    def create_feedback_service(self, app: KaiaApp, state: State):
+        if self.recordings_folder is None:
+            return None
+        return FeedbackService(self.templates, app.brainbox_cache_folder, self.recordings_folder)
 
     def create_sound_event_to_stt_command(self, app: KaiaApp, state: State):
         # The first recognition after the start waits for the model to load
@@ -161,7 +168,8 @@ def run_nlu_testbed(
 ):
     """
     Deploys Ultimate NLU trained by train_ultimate_nlu on `folder` and starts the testbed on `templates`:
-    a web page with the microphone and the chat, where every phrase gets the report of the NLU.
+    a web page with the microphone and the chat, where every phrase gets the report of the NLU. The recordings that the user
+    has rated there go to `folder`/recordings, see evaluate_on_recordings.
     The BrainBox started by run_inference_brainbox with the same `working_folder` must be running.
     Without `deploy_models`, the testbed works with the models that were deployed the last time, whatever they are.
     """
@@ -176,7 +184,9 @@ def run_nlu_testbed(
     settings.kaia = None
     settings.brainbox = None
     settings.avatar_server.custom_html = (Path(__file__).parent/'index.html').read_text()
-    settings.avatar_processor = TestbedDaemonSettings(templates=templates, stt=stt, intent_source=intent_source)
+    settings.avatar_processor = TestbedDaemonSettings(
+        templates=templates, stt=stt, intent_source=intent_source, recordings_folder=folder/'recordings',
+    )
     settings.brainbox_setup = testbed_deciders(stt)
     settings.bind_app(app)
 

@@ -42,6 +42,12 @@ class NLULatency:
     ner_finished: datetime | None = None
     emitted: datetime | None = None
 
+    @property
+    def seconds(self) -> float | None:
+        """From the end of the recording, or from the typed text, to the decision"""
+        start = self.recording_finished or self.stt_finished
+        return None if start is None or self.emitted is None else (self.emitted - start).total_seconds()
+
     def to_str(self) -> str:
         parts = []
         if self.recording_started is not None and self.recording_finished is not None:
