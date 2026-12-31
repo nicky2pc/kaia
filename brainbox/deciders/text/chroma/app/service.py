@@ -131,8 +131,12 @@ class ChromaService(IChroma):
         classifier = self._get_classifier(collection_name)
         return classifier.scores(texts, self._encode(texts), by_nearest) if len(texts) > 0 else []
 
+    def familiarity(self, texts: list[str], collection_name: str|None = None) -> list[float]:
+        classifier = self._get_classifier(collection_name)
+        return [classifier.familiarity(text) for text in texts]
+
     def _classifier_file(self, collection_name: str) -> Path:
-        return self.classifiers_folder/f'{collection_name}.joblib'
+        return self.classifiers_folder/f'{collection_name}.{IntentClassifier.VERSION}.joblib'
 
     def _train_classifier(self, collection_name: str|None, texts: list[str], embeddings: list[list[float]], metadatas: list[dict]) -> None:
         name = self._get_collection_name(collection_name)
@@ -145,7 +149,7 @@ class ChromaService(IChroma):
         if name not in self._classifiers:
             try:
                 self._classifiers[name] = joblib.load(self._classifier_file(name))
-            except Exception:  # there is no file, or it was not written to the end
+            except Exception:  # there is no file of this version, or it was not written to the end
                 records = self.export_collection(collection_name)
                 if len(records) == 0:
                     raise ValueError(f'The collection `{name}` is empty, train or import it')

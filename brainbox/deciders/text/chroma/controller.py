@@ -71,6 +71,10 @@ class ChromaController(DockerMarshallingController[ChromaSettings]):
             ),
         )
         yield SelfTestCase(
+            Chroma.new_task().familiarity([utterances[0]['text'], 'сет зе таймер']),
+            lambda result, api, tc: tc.assertEqual([1, 0], result),
+        )
+        yield SelfTestCase(
             Chroma.new_task().export_collection(),
             lambda result, api, tc: tc.assertEqual([u['text'] for u in utterances], [r['text'] for r in result]),
         )

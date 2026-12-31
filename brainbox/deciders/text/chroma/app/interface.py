@@ -30,5 +30,11 @@ class IChroma:
         ...
 
     @brainbox_endpoint
+    def familiarity(self, texts: list[str], collection_name: str|None = None) -> list[float]:
+        """The share of the pieces of the words, 3-5 letters each, that the utterances of the collection have. It is about 0.8 for the
+        phrases in their languages, and about 0.5 for the same phrases in the letters of another language: "Ай вона спик ту Анна"."""
+        ...
+
+    @brainbox_endpoint
     def get_vector(self, text: str) -> list[float]:
         ...
