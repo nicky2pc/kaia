@@ -67,7 +67,7 @@ class NLUReportEvent(IMessage):
     text: str | None  # the most probable of the heard ones, or the one that has given the command
     hearings: list[HeardText] | None  # everything that may have been heard
     commands: list[tuple[str, float]]  # with their probabilities, the most probable first
-    slots: dict[str, str]  # the raw outputs of the slots model by the texts it was asked about
+    slots: dict[str, str]  # the raw outputs of the slots model by its inputs
     recognition: str | Utterance | None
     error: Any = None
     latency: NLULatency | None = None
@@ -88,8 +88,9 @@ class NLUReportEvent(IMessage):
             lines.append('commands: ' + ' | '.join(f'{probability:.2f} {name}' for name, probability in self.commands[:count]))
         if len(self.double_check) > 0:
             lines.append('double check: ' + ' | '.join(f'{yes:.2f} {name}' for name, yes in self.double_check))
-        for text, slots in self.slots.items():
-            lines.append(f'slots of {text!r}: ' + ' | '.join(line for line in slots.strip().splitlines()))
+        for prompt, slots in self.slots.items():
+            text, *slots = [line for line in f'{prompt}\n{slots}'.splitlines() if line != '']
+            lines.append(f'slots of {text!r}: ' + ' | '.join(slots))
         if isinstance(self.recognition, Utterance):
             lines.append(f'recognized: {intent_label(self.recognition.template.get_name())} {self.recognition.value}')
         else:

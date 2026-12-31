@@ -46,6 +46,9 @@ class ChromaMock(ISelfManagingDecider):
     def classify(self, texts: list[str], collection_name: str | None = None, by_nearest: bool = False) -> list[dict[str, float]]:
         return [{CALL.get_name(): 0.8 if text.startswith('Call') else -0.8, WEATHER.get_name(): -0.8, 'none': -0.8} for text in texts]
 
+    def familiarity(self, texts: list[str], collection_name: str | None = None) -> list[float]:
+        return [1 for _ in texts]
+
 
 class DecimaMock(ISelfManagingDecider):
     def get_name(self):
@@ -60,7 +63,8 @@ class LlamaLoraServerMock(ISelfManagingDecider):
         return 'LlamaLoraServer'
 
     def completion(self, task_name: str, prompt: str, max_tokens: int = 32):
-        return f'\nintent: {_label(CALL)}\nperson: Naruto'
+        intent = f'\nintent: {_label(CALL)}'
+        return ('' if prompt.endswith(intent) else intent) + '\nperson: Naruto'
 
 
 class GigaAMMock(ISelfManagingDecider):
@@ -111,7 +115,8 @@ class TestbedTestCase(TestCase):
         self.assertIsNone(report.hearings)
         self.assertEqual({f'{_label(CALL)} (no option of the list)', _label(WEATHER), 'none'}, {name for name, _ in report.commands})
         self.assertEqual([(f'{_label(CALL)} (no option of the list)', 0.9)], report.double_check)
-        self.assertEqual({'Call the ninja': f'\nintent: {_label(CALL)}\nperson: Naruto'}, report.slots)
+        self.assertEqual({f'Call the ninja\nintent: {_label(CALL)}': '\nperson: Naruto'}, report.slots)
+        self.assertIn(f"slots of 'Call the ninja': intent: {_label(CALL)} | person: Naruto\n", report.to_str())
         self.assertIsInstance(report.recognition, Utterance)
         self.assertEqual({'person': 'Naruto'}, report.recognition.value)
         self.assertEqual(report.file_id, _last(messages, RecognitionEvent).file_id)

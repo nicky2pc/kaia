@@ -9,15 +9,15 @@ one `name: value` line per variable:
 
 The intent is `TemplatesCollection.template`, or `none` if the text is not a command. Durations are `1h 30m`
 (only non-zero parts), numbers are digits, options are the values of the template whatever the language of the text
-(the options that are not in the template are as they were said). Adapters trained before the intent line output
-only the variables, with `-` for no variables; they are still read.
+(the options that are not in the template are as they were said). If the input ends with the intent line, the output has
+only the variables.
 """
 import re
 from datetime import timedelta
 from functools import lru_cache
 from typing import Any
 from grammatron import (
-    Template, LanguageDispatchDub, VariableDub, DubParameters, TimedeltaDub, CategoricalVariableDub, CardinalDub,
+    Template, LanguageDispatchDub, VariableDub, DubParameters, TimedeltaDub, CategoricalVariableDub, CardinalDub, OrdinalDub,
 )
 from grammatron.dubs.implementation.int_dub import _IntDub
 from grammatron.grammars.grammar_setter import GrammarSetter
@@ -50,12 +50,16 @@ def no_command_text() -> str:
 
 @lru_cache
 def _number_words() -> tuple[re.Pattern, dict[str, str]]:
-    """The numbers by their words, "zweiundzwanzig" or "двадцати двух". Without 1: "one" and "один" are not always a number"""
-    dub, digits = CardinalDub(2, 99), {}
+    """The numbers by their words, "zweiundzwanzig", "двадцати двух" or "ninth". Without "one" and "second": "a twenty second timer"."""
+    digits = {}
     for language in ('en', 'de', 'ru'):
         parameters = DubParameters(language=language, grammar_rule=GrammarSetter.get_default_grammar_for_language(language))
-        for value in dub.get_values():
-            digits |= {words.lower().replace('-', ' '): str(value) for words in dub.value_to_all_strs(value, parameters)}
+        for dub in (CardinalDub(2, 99), OrdinalDub(3, 31)):
+            for value in dub.get_values():
+                forms = set(dub.value_to_all_strs(value, parameters))
+                if language == 'de' and dub.is_ordinal:
+                    forms |= {form + ending for form in forms if form.endswith('te') for ending in 'mnrs'}
+                digits |= {words.lower().replace('-', ' '): str(value) for words in forms if not words.endswith('second')}
     longest_first = '|'.join(words.replace(' ', '[ -]') for words in sorted(digits, key=len, reverse=True))
     return re.compile(rf'(?<![\w-])(hundred (?:and )?|сто )?({longest_first})(?!\w)', re.IGNORECASE), digits
 

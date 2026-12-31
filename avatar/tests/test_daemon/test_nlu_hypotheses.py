@@ -3,6 +3,7 @@ from dataclasses import replace
 from datetime import timedelta
 from enum import Enum
 from math import exp
+from typing import Iterable
 from unittest import TestCase
 from brainbox import BrainBox, ISelfManagingDecider
 from grammatron import Template, VariableDub, TimedeltaDub, CardinalDub, OptionsDub, PluralAgreement, Utterance
@@ -106,10 +107,14 @@ def _odds(confidence: float) -> float:
 
 
 class CommandsTestCase(TestCase):
-    def compare(self, scores: dict[str, dict[str, float]], *heard: HeardText, templates=TEMPLATES) -> dict[VoiceCommand, float]:
+    def compare(
+            self, scores: dict[str, dict[str, float]], *heard: HeardText, templates=TEMPLATES, familiarity: Iterable[float] = ()
+    ) -> dict[VoiceCommand, float]:
         """The probabilities of the commands, the first one is the best. `scores` are by the texts for Chroma"""
         commands = VoiceCommands(templates)
         hearings = [commands.read(text) for text in heard]
+        for hearing, share in zip(hearings, familiarity):
+            hearing.familiarity = share
         for hearing in hearings:
             for reading in hearing.readings:
                 reading.scores = {} if reading.text is None else scores[reading.text]
@@ -369,6 +374,17 @@ class CommandsTestCase(TestCase):
         scores = {'Call Oleg': _scores(none=-0.5), 'Call X': _scores(photos=-0.5)}
         self.assertLess(self.compare(scores, _heard('Call Oleg', _word('Oleg', 0.9, 'Call [Oleg]')))[CALL_OLEG], 0.01)
 
+    def test_option_that_the_command_does_not_need(self):
+        """The command is known by the text with X, but it does not follow that the option was said"""
+        scores = {'What date is it, morrow': _scores(date=0.1, none=-0.5), 'What date is it X': _scores(date=0.9, none=-0.9)}
+        for confidence, expected in ((0.1, VoiceCommand(DATE.get_name())), (0.9, VoiceCommand(DATE.get_name(), 'day', Day.Tomorrow))):
+            found = _word('Tomorrow', confidence, 'What date is it [morrow]')
+            self.assertBest(expected, self.compare(scores, _heard('What date is it, morrow', found)), 0.7)
+        # A whole phrase of the command is always like the command, whatever was said
+        guess = _word('Tomorrow', 0.02, '[What did it mean, morrow]', 'What date is *?')
+        scores = {'What did it mean, morrow': _scores(date=-0.4, none=0.8), 'What date is X?': _scores(date=1, none=-1)}
+        self.assertBest(VoiceCommand(NO_INTENT), self.compare(scores, _heard('What did it mean, morrow', guess)), 0.7)
+
     def test_whole_phrases(self):
         """A short command may be misheard as a whole"""
         probabilities = self.compare(
@@ -417,6 +433,17 @@ class CommandsTestCase(TestCase):
         heard = [_heard(text, _word('Oleg', 0.999, text), probability=0.5) for text in ('Call [Oleg]', 'Coll [Oleg]')]
         scores |= {'Call [Oleg]': _scores(none=-0.5), 'Coll [Oleg]': _scores(none=-0.5), 'Coll X': _scores(call=0.8, none=-0.5)}
         self.assertBest(CALL_OLEG, self.compare(scores, *heard), 0.95)
+
+    def test_familiar_hearing(self):
+        """The words in the letters of another language are less familiar, and they weigh less than the same words in their own"""
+        scores = {'Call Oleg': _scores(none=-0.5), 'Call X': _scores(call=0.4, none=-0.5), 'Кол Олег': _scores(none=0.6)}
+        heard = _heard('Кол Олег', probability=0.7), _heard('Call Oleg', _word('Oleg', 0.999, 'Call [Oleg]'), probability=0.3)
+        self.assertBest(VoiceCommand(NO_INTENT), self.compare(scores, *heard), 0.8)
+        self.assertBest(CALL_OLEG, self.compare(scores, *heard, familiarity=(0.4, 0.8)), 0.7)
+        # Only the difference matters
+        same = self.compare(scores, *heard, familiarity=(0.4, 0.4))
+        for command, probability in self.compare(scores, *heard).items():
+            self.assertAlmostEqual(probability, same[command])
 
     def test_reading_of_a_candidate(self):
         """The one that speaks for the command the most, with the heard words if there is any"""
@@ -509,9 +536,13 @@ class ChromaMock(ISelfManagingDecider):
 
     def classify(self, texts: list[str], collection_name: str | None = None, by_nearest: bool = False) -> list[dict[str, float]]:
         assert by_nearest == (collection_name == OPTION_COLLECTION) == all('X' in text for text in texts)
+        assert (collection_name == OPTION_COLLECTION) == all('X' in text for text in texts)
         if collection_name in self.fails:
             raise ValueError('The collection is empty')
         return [{**_scores(call=-1, photos=-1, date=-1, weather=-1, wake=-1, none=0), **self.scores.get(text, {})} for text in texts]
+
+    def familiarity(self, texts: list[str], collection_name: str | None = None) -> list[float]:
+        return [0.8 if text.isascii() else 0.4 for text in texts]
 
 
 class DecimaMock(ISelfManagingDecider):
@@ -539,7 +570,8 @@ class SlotsMock(ISelfManagingDecider):
 
     def completion(self, task_name: str, prompt: str, max_tokens: int = 32):
         self.requests.append(prompt)
-        return self.slots[prompt]
+        text, *chosen = prompt.split('\nintent: ')
+        return self.slots[text] if len(chosen) == 0 else re.sub('^\nintent: .+', '', self.slots[text])
 
 
 SCORES = {
@@ -602,6 +634,16 @@ class NLUServiceFlowTestCase(TestCase):
             HeardText('Call Lou', 0.7, ['en'], []), HeardText('Кол Людмила', 0.3, ['ru'], [option]),
         ))
 
+    def test_command_in_the_letters_of_another_language(self):
+        """It is not a command in these letters, but they are less familiar to Chroma"""
+        scores = {'Call X': _scores(call=0.4, none=-0.5), 'Кол Люмила': _scores(none=0.6), 'Кол X': _scores(none=0.6)}
+        heard = _heard('Кол Люмила', probability=0.7), replace(LUMILA, probability=0.3)
+        slots = {'Кол Люмила': '\nintent: none', LUMILA.text: f'\nintent: {intent_label(CALL.get_name())}\nperson: Lyudmila'}
+        for source in IntentSource.ALL:
+            with self.subTest(source=source):
+                recognition = self.recognize(*heard, scores=scores, slots=slots, intent_source=source)
+                self.assertCommand(CALL, dict(person='L'), recognition)
+
     def test_not_a_command(self):
         self.assertEqual('Cole Lumila', self.recognize(_heard('Cole Lumila')))
         for nothing in dict(typed=''), dict(typed=' '), dict():
@@ -621,6 +663,7 @@ class NLUServiceFlowTestCase(TestCase):
         heard = _heard(text, _word('Lyudmila', 0.99, 'Wake [Lumila] in 5 minutes'))
         for slots, expected in (
             ('\nintent: Intents.wake\nperson: Lumila\ndelay: 5m', dict(person='L', delay=timedelta(minutes=5))),
+            ('\nintent: none\ndelay: 5m', dict(person='L', delay=timedelta(minutes=5))),
             ('\nintent: Intents.wake\nperson: Lumila', None),
             ('\nintent: Intents.wake\ndelay: 5m\nwhen: 5m', None),
             ('five minutes', None),
@@ -629,7 +672,7 @@ class NLUServiceFlowTestCase(TestCase):
             with self.subTest(slots=slots):
                 recognition = self.recognize(heard, slots=slots and {text: slots})
                 self.assertEqual(expected, recognition.value if isinstance(recognition, Utterance) else None)
-                self.assertEqual([text] if slots else [], self.slots.requests)
+                self.assertEqual([f'{text}\nintent: Intents.wake'] if slots else [], self.slots.requests)
 
     def test_option_that_the_slots_model_has_read(self):
         """It knows the options in other languages"""
@@ -687,6 +730,11 @@ class NLUServiceFlowTestCase(TestCase):
             WAKE, dict(person='L', delay=timedelta(minutes=5)), self.recognize(heard, slots=slots, intent_source=IntentSource.AGREEMENT)
         )
         self.assertEqual([text], self.slots.requests)
+        # But if it has named no command, and the command is chosen without it, it is asked about the variables of this command
+        scores, slots = {'Wake X in 5 minutes': _scores(wake=0.1, none=0)}, {text: '\nintent: none\ndelay: 5m'}
+        recognition = self.recognize(heard, scores=scores, slots=slots, yes={'Wake X in delay': 0.9})
+        self.assertCommand(WAKE, dict(person='L', delay=timedelta(minutes=5)), recognition)
+        self.assertEqual([text, f'{text}\nintent: {intent_label(WAKE.get_name())}'], self.slots.requests)
 
     def test_name_that_is_not_in_the_list(self):
         """A name of the list is a little like it"""

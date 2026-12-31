@@ -63,7 +63,12 @@ class SlotsFormatTestCase(TestCase):
             ('просто двадцать минут', 'просто 20 минут'),
             ('Remind me in 15 minutes', 'Remind me in 15 minutes'),
             ('Tell me when the second one is ready', 'Tell me when the second one is ready'),
+            ('Set a twenty second timer', 'Set a 20 second timer'),
             ('Often a tent', 'Often a tent'),
+            ('Stop the ninth alarm', 'Stop the 9 alarm'),
+            ('Stop the 9th alarm', 'Stop the 9 alarm'),
+            ('Stopp den Zehnten Wecker', 'Stopp den 10 Wecker'),
+            ('Выключи десятый будильник', 'Выключи 10 будильник'),
         ):
             self.assertEqual(expected, numbers_to_digits(text))
 

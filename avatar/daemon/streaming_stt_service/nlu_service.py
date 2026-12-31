@@ -8,7 +8,7 @@ from ..brainbox_service import BrainBoxService
 from ..stt_service import STTTrainingCommand, TemplatesRecognitionRequest, FreeSpeechRecognitionRequest, RecognitionEvent
 from ..stt_service.stt.free_speech_recognition import FreeSpeechPostprocessor
 from .nlu_hypotheses import Candidate, Hearing, VoiceCommands, share_options
-from .nlu_slots import numbers_to_digits, text_to_slots, slots_to_values, intent_label, INTENT, NO_INTENT
+from .nlu_slots import numbers_to_digits, text_to_slots, slots_to_text, slots_to_values, intent_label, INTENT, NO_INTENT
 from .nlu_text_event import HeardText, NLUTextEvent
 
 # The Chroma collection that names the command of an option. It has the phrases with ANY_OPTION instead of the options: "Call X" of
@@ -22,7 +22,7 @@ POSSIBLE = 0.1
 class IntentSource:
     """Who decides the intent in NLUService"""
     CHROMA = 'chroma'  # the classifier that Chroma trains on the phrases of the commands
-    LORA = 'lora'  # the slots model (LoRA): its `intent` line; Chroma is not used
+    LORA = 'lora'  # the slots model (LoRA): its `intent` line; Chroma only tells which of the heard texts is more familiar
     AGREEMENT = 'agreement'  # the command is accepted only if Chroma and the slots model name the same intent
     ALL = (CHROMA, LORA, AGREEMENT)
 
@@ -142,11 +142,20 @@ class NLUService(AvatarService):
                 Chroma.new_task(id=_job_id(event, 'nlu-options'))
                 .classify([reading.text for reading in with_option], OPTION_COLLECTION, by_nearest=True)
             )
-        for group, results in zip((plain, with_option), self.execute(event, tasks)):
+        for group, results in zip((plain, with_option), self._execute_with_familiarity(event, meaning, tasks)):
             for reading, scores in zip(group, results):
                 reading.scores = scores
 
+    def _execute_with_familiarity(self, event: NLUTextEvent, meaning: Meaning, tasks: list[BrainBox.Task]) -> list:
+        texts = [hearing.text for hearing in meaning.hearings]
+        task = Chroma.new_task(id=_job_id(event, 'nlu-familiarity')).familiarity(texts, self.collection_name)
+        familiarity, *results = self.execute(event, [task, *tasks])
+        for hearing, share in zip(meaning.hearings, familiarity):
+            hearing.familiarity = share
+        return results
+
     def _score_by_slots_model(self, event: NLUTextEvent, commands: VoiceCommands, meaning: Meaning) -> None:
+        self._execute_with_familiarity(event, meaning, [])
         for hearing in meaning.hearings:
             intent, _ = self._read_slots(event, hearing.text, meaning)
             scores = {name: 1 if intent_label(name) == intent else -1 for name in (*commands.templates, NO_INTENT)}
@@ -199,7 +208,7 @@ class NLUService(AvatarService):
             # would silently drop what the user said, e.g. "the date tomorrow" would be answered with today's date.
             if self.slots_adapter is None:
                 return None
-            _, slots = self._read_slots(event, candidate.text, meaning)
+            _, slots = self._read_slots(event, candidate.text, meaning, command.intent)
             if slots is None:
                 return None
             others = slots_to_values(template, {name: text for name, text in slots.items() if name not in values})
@@ -212,9 +221,16 @@ class NLUService(AvatarService):
             # e.g. the model has seen no value, but the template has no sequence without variables
             return None
 
-    def _read_slots(self, event: NLUTextEvent, text: str, meaning: Meaning) -> tuple[str|None, dict[str, str]|None]:
-        """The intent and the variables that the slots model has read in the text"""
+    def _read_slots(
+            self, event: NLUTextEvent, text: str, meaning: Meaning, intent: str|None = None
+    ) -> tuple[str|None, dict[str, str]|None]:
+        """
+        The intent and the variables that the slots model reads in the text. If the `intent` is already chosen, the model gets it and
+        adds only the variables. By itself it could answer "not a command", and "stop the seventh alarm" would stop all the alarms
+        """
         text = numbers_to_digits(text)
+        if intent is not None and f'{INTENT}: {intent_label(intent)}' not in meaning.slots.get(text, '').splitlines():
+            text += slots_to_text({}, intent)
         if text not in meaning.slots:
             task = (
                 LlamaLoraServer

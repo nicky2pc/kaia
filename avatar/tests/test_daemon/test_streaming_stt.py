@@ -1,4 +1,5 @@
 import json
+import re
 from datetime import timedelta
 from enum import Enum
 from unittest import TestCase
@@ -115,6 +116,9 @@ class ChromaMock(ISelfManagingDecider):
     def classify(self, texts: list[str], collection_name: str | None = None, by_nearest: bool = False) -> list[dict[str, float]]:
         return [self.scores for _ in texts]
 
+    def familiarity(self, texts: list[str], collection_name: str | None = None) -> list[float]:
+        return [1 for _ in texts]
+
 
 class LlamaLoraServerMock(ISelfManagingDecider):
     def __init__(self, answer: str = f'\nintent: {YES.get_name()}'):
@@ -124,7 +128,7 @@ class LlamaLoraServerMock(ISelfManagingDecider):
         return 'LlamaLoraServer'
 
     def completion(self, task_name: str, prompt: str, max_tokens: int = 32):
-        return self.answer
+        return self.answer if '\nintent: ' not in prompt else re.sub('^\nintent: .+', '', self.answer)
 
 
 class TranscriptionTestCase(TestCase):

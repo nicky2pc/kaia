@@ -19,6 +19,9 @@ WRITTEN = 0.9
 # "No" of the double check is almost always right, but "yes" is also its answer to "I called Anna". So "yes" with these odds changes
 # nothing, and a surer one multiplies the odds of the command by no more than MOST_SUPPORT
 NEUTRAL_YES, MOST_SUPPORT = 3, 2
+# How fast the odds of a heard text grow with its familiarity, see IChroma.familiarity. English words in Russian letters are as probable
+# by the sound as in their own, but nobody says "Ай вона спик ту Анна"
+SHARPNESS_OF_FAMILIARITY = 10
 # It stands for any option in the texts for Chroma. The name of the variable would name the command: "Don't call artist"
 ANY_OPTION = 'X'
 
@@ -55,6 +58,7 @@ class Hearing:
     text: str
     probability: float
     readings: list[Reading]  # the first one is the text itself
+    familiarity: float = 0  # of the text to Chroma. Only the differences between the texts matter
 
 
 @dataclass
@@ -160,12 +164,13 @@ class VoiceCommands:
         """
         Everything that could have been said has a weight, and its probability is the share of this weight in the sum of all of them.
         A command weighs `odds_of_score`, and so does a phrase that is not a command. It is the average over the heard texts, by their
-        probabilities, and over the readings of each one, by their odds. Something unknown weighs 1.
+        probabilities and familiarity, and over the readings of each one, by their odds. Something unknown weighs 1.
         The most probable candidates are the first.
         """
-        weights, best = Counter(), {}
-        for hearing in hearings:
-            for command, weight, reading in self._weigh(hearing):
+        weights, best, hearings = Counter(), {}, list(hearings)
+        odds = [hearing.probability * exp(SHARPNESS_OF_FAMILIARITY * hearing.familiarity) for hearing in hearings]
+        for hearing, odds_of_hearing in zip(hearings, odds):
+            for command, weight, reading in self._weigh(hearing, odds_of_hearing / sum(odds)):
                 weights[command] += weight
                 rank = not reading.is_phrase, weight
                 if command not in best or rank > best[command][0]:
@@ -183,30 +188,37 @@ class VoiceCommands:
             candidates.append(Candidate(command, (weight + alike) / (weight + others), share, hearing.text, reading.text))
         return sorted(candidates, key=lambda candidate: -candidate.probability)
 
-    def _weigh(self, hearing: Hearing) -> Iterable[tuple[VoiceCommand, float, Reading]]:
+    def _weigh(self, hearing: Hearing, probability: float) -> Iterable[tuple[VoiceCommand, float, Reading]]:
         itself = hearing.readings[0]
         all_odds = sum(reading.odds for reading in hearing.readings)
 
         def weight(share: float, score: float) -> float:
-            return hearing.probability * share * odds_of_score(score)
+            return probability * share * odds_of_score(score)
 
         def without_option(intent: str) -> VoiceCommand:
             return VoiceCommand(intent, is_listed=intent not in self.needing_option)
+
+        def best_score(intent: str, *others: Reading) -> float:
+            """Of the text itself and the others: "Play X from the beginning" may be about a film or a radio station"""
+            return max(reading.scores.get(intent, -1) for reading in (itself, *others))
 
         for reading in hearing.readings:
             share = reading.odds / all_odds
             if len(reading.commands) == 0:
                 for intent, score in reading.scores.items():
                     if intent == NO_INTENT or intent in self.templates:
+                        if reading is itself and intent not in self.needing_option:
+                            # "It's a bit dark" is as much about the light as "It's a X dark", with the room "Bad" that was hardly heard
+                            score = best_score(intent, *(
+                                r for r in hearing.readings if not r.is_phrase and intent in {command.intent for command in r.commands}
+                            ))
                         yield without_option(intent), weight(share, score), reading
                 continue
             # Two options at different places were both said: "What is the weather in Paris tomorrow"
             rivals = 1 + sum(other.odds for other in hearing.readings if _overlap(reading.place, other.place))
             if reading.text is not None:  # an option said alone names no command
                 for command in reading.commands:
-                    # The best of the two texts: "Play X from the beginning" may be about a film or a radio station
-                    score = max(scores.get(command.intent, -1) for scores in (reading.scores, itself.scores))
-                    yield command, weight(reading.odds / rivals, score), reading
+                    yield command, weight(reading.odds / rivals, best_score(command.intent, reading)), reading
             scores = reading.scores if reading.text is not None else itself.scores
             yield VoiceCommand(NO_INTENT), weight(share, scores.get(NO_INTENT, -1)), reading
             # Another command is judged by the text itself: "Good night, Anna". The option says nothing against a command that has
