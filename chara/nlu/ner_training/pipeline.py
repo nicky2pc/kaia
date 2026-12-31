@@ -4,8 +4,10 @@ import random
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Iterable
 from brainbox.deciders import LlamaLoraSFTTrainer
 from brainbox.deciders.text.llama_lora_sft_trainer.app.interface import TrainingSettings
+from avatar.daemon.streaming_stt_service.nlu_slots import numbers_to_digits
 from chara.common import Chara
 from ..slm_training.pipeline import LlamaLoraPipeline, training_run_folder
 from ..slm_training.stats import TrainingRunStats, CheckpointValStats
@@ -52,7 +54,7 @@ class NerTrainingPipeline:
 
     def __init__(self,
                  model_id: str = 'gemma-3-270m-it',
-                 samples_per_intent: int | None = 400,
+                 samples_per_intent: int | None = 1000,
                  samples_per_slot_free_intent: int | None = 150,
                  validation_per_intent: int = 50,
                  test_share: float = 0.15,
@@ -71,10 +73,15 @@ class NerTrainingPipeline:
         self.other_words_share = other_words_share
         self.seed = seed
 
-    def __call__(self, text_dataset: list[dict], negatives: list[str] | None = None) -> NerTrainingReport:
+    def __call__(
+            self, text_dataset: list[dict], negatives: list[str] | None = None, other_words: Iterable[str] = ()
+    ) -> NerTrainingReport:
+        """
+        `other_words` are those of the `negatives` that may be said beside a command. "Do not turn on the light" may not
+        """
         @Chara.phase
         def samples():
-            train, validation = self._samples(text_dataset, negatives or [])
+            train, validation = self._samples(text_dataset, negatives or [], other_words)
             for name, data in (('train', train), ('validation', validation)):
                 (Chara.current.folder / f'{name}.jsonl').write_text(
                     ''.join(json.dumps(dict(INPUT=s['INPUT'], OUTPUT=s['OUTPUT']), ensure_ascii=False) + '\n' for s in data)
@@ -95,7 +102,7 @@ class NerTrainingPipeline:
 
         return NerTrainingReport(stats, best.number, self._accuracy(best, validation), adapter)
 
-    def _samples(self, text_dataset: list[dict], negatives: list[str]):
+    def _samples(self, text_dataset: list[dict], negatives: list[str], other_words: Iterable[str] = ()):
         intents_with_values = {r['intent'] for r in text_dataset if r['values']}
         records = list(text_dataset)
         timer_intents = {r['intent'] for r in records if any(v['type'] == 'TimedeltaDub' for v in r['values'])}
@@ -103,7 +110,7 @@ class NerTrainingPipeline:
         for intent in sorted(timer_intents) if self.synthetic_timers_per_language > 0 else ():
             records.extend(synthetic_timer_records(intent, languages, self.synthetic_timers_per_language, self.seed))
         rnd = random.Random(self.seed)
-        texts = sorted({r['text'] for r in records})
+        texts = sorted({numbers_to_digits(r['text']) for r in records})
         test_texts = set(rnd.sample(texts, int(len(texts) * self.test_share)))
         by_intent = defaultdict(lambda: ([], []))
         for record in records:
@@ -112,7 +119,7 @@ class NerTrainingPipeline:
                 continue
             sample.update(intent=record['intent'], language=record['language'], variables=frozenset(v['name'] for v in record['values']))
             options = frozenset((v['name'], v['value']) for v in record['values'] if v['type'] == 'OptionsDub')
-            by_intent[record['intent']][record['text'] in test_texts].append((sample, options))
+            by_intent[record['intent']][numbers_to_digits(record['text']) in test_texts].append((sample, options))
         train, validation = [], []
         for intent in sorted(by_intent):
             intent_train, intent_validation = by_intent[intent]
@@ -129,11 +136,13 @@ class NerTrainingPipeline:
             sample.update(intent='none', language='none')
             (validation if i < held else train).append(sample)
         rnd.shuffle(train)
+        other_words = sorted(set(other_words) & set(negatives[held:]))
 
-        def with_other_words(samples: list[dict]) -> list[dict]:
-            return [add_other_words(s, negatives[held:], rnd) if rnd.random() < self.other_words_share else s for s in samples]
+        def as_heard(samples: list[dict]) -> list[dict]:
+            samples = [add_other_words(s, other_words, rnd) if rnd.random() < self.other_words_share else s for s in samples]
+            return [dict(s, INPUT=numbers_to_digits(s['INPUT'])) for s in samples]
 
-        return with_other_words(train), with_other_words(validation)
+        return as_heard(train), as_heard(validation)
 
     def _take_samples(self, samples: list[tuple[dict, frozenset]], limit: int | None) -> list[dict]:
         """

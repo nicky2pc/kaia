@@ -257,7 +257,7 @@ class CreateOptionNegativesTestCase(TestCase):
 
 class TrainUltimateNluTestCase(TestCase):
     def test_negatives_are_trained_and_fingerprinted(self):
-        dataset = [dict(text='what time is it', intent='time', language='en', values=[])]
+        dataset = [dict(text='call Yuki', pattern='call {person}', options=dict(person='Yuki'), intent='call', language='en', values=[])]
         nlu = TrainingMock(NluTrainingReport(0.5))
         ner = TrainingMock(NerTrainingReport(TrainingRunStats(TrainingRun('model', 'nlu-slots', 'guid'), []), 0))
         with Loc.create_test_folder() as folder:
@@ -274,7 +274,8 @@ class TrainUltimateNluTestCase(TestCase):
         self.assertEqual(3, len({without_negatives, with_general_negatives, with_negatives}))
         self.assertEqual([with_negatives], trained_in)
         self.assertEqual((dataset, ['nice weather', 'where is my cup'], [dict(text='where is {person}', language='en')]), nlu.arguments)
-        self.assertEqual((dataset, ['nice weather', 'where is my cup']), ner.arguments)
+        self.assertEqual((dataset, ['nice weather', 'where is Yuki', 'where is my cup']), (ner.arguments[0], sorted(ner.arguments[1])))
+        self.assertEqual(['nice weather', 'where is my cup'], ner.arguments[2])
 
     def test_deployment(self):
         # BrainBox.Api.serverless_test has the default resources folder, with the real lm.binary of the developer

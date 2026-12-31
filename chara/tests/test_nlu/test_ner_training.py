@@ -3,6 +3,7 @@ from unittest import TestCase
 from brainbox import BrainBox
 from brainbox.deciders import Collector
 from foundation_kaia.misc import Loc
+from avatar.daemon.streaming_stt_service.nlu_slots import numbers_to_digits
 from chara.common import Chara
 from chara.nlu.ner_training import NerTrainingPipeline, record_to_sample
 from chara.nlu.ner_training.dataset import add_other_words, synthetic_timer_records
@@ -31,7 +32,7 @@ TEXT_DATASET = (
 
 
 NEGATIVES = ['pass the salt', 'nice weather today', 'where is my cup', 'the coffee is cold']
-ANSWERS = {r['text']: record_to_sample(r)['OUTPUT'] for r in TEXT_DATASET} | {t: '\nintent: none' for t in NEGATIVES}
+ANSWERS = {numbers_to_digits(r['text']): record_to_sample(r)['OUTPUT'] for r in TEXT_DATASET} | {t: '\nintent: none' for t in NEGATIVES}
 
 
 class SlotsServerMock(LlamaLoraServerMock):
@@ -141,12 +142,25 @@ class NerTrainingPipelineTestCase(TestCase):
 
     def test_share_of_words_that_are_no_values(self):
         pipeline = NerTrainingPipeline(test_share=0.25, synthetic_timers_per_language=60, other_words_share=0.25)
-        for samples, plain in zip(pipeline._samples(TEXT_DATASET, NEGATIVES), self._plain(pipeline)):
+        for samples, plain in zip(pipeline._samples(TEXT_DATASET, NEGATIVES, NEGATIVES), self._plain(pipeline)):
             changed = [(s, p) for s, p in zip(samples, plain, strict=True) if s != p]
             self.assertAlmostEqual(0.25, len(changed) / len(plain), delta=0.1)
             for sample, before in changed:
                 self.assertEqual(before['OUTPUT'], sample['OUTPUT'])
                 self.assertIn(before['INPUT'][1:].rstrip('.!?'), sample['INPUT'])
+
+    def test_negatives_that_change_a_command_are_not_beside_it(self):
+        pipeline = NerTrainingPipeline(test_share=0, synthetic_timers_per_language=0, other_words_share=1)
+        train, _ = pipeline._samples(TEXT_DATASET, [*NEGATIVES, 'do not stop it'], NEGATIVES)
+        commands = [s['INPUT'] for s in train if s['intent'] != 'none']
+        self.assertTrue(any(NEGATIVES[0] in text for text in commands))
+        self.assertFalse(any('do not stop it' in text for text in commands))
+
+    def test_numbers_are_digits_as_in_the_service(self):
+        train, _ = NerTrainingPipeline(test_share=0, other_words_share=0)._samples(TEXT_DATASET, NEGATIVES)
+        texts = {s['INPUT'] for s in train}
+        self.assertEqual({numbers_to_digits(text) for text in texts}, texts)
+        self.assertIn('cancel the 3 timer', texts)
 
     @staticmethod
     def _plain(pipeline: NerTrainingPipeline):
