@@ -1,4 +1,4 @@
-{% if case.wish not in ('prohibition', 'story') %}
+{% if case.wish not in ('prohibition', 'story') and case.variable %}
 Write {{ case.n_phrases }} phrases in {{ case.language }} that a person says at home. Every phrase mentions `{{ case.variable }}`.
 
 {% if case.description %}`{{ case.variable }}` stands for: {{ case.description }}{% endif %}
@@ -19,14 +19,27 @@ A voice assistant has {{ 'these commands' if case.commands|length > 1 else 'this
 
 {% if case.wish == 'prohibition' %}
 Write {{ case.n_phrases }} phrases in {{ case.language }} with which a person tells the assistant NOT to do it. Every phrase says the command itself with a negation. For the command "Open {door}" these are "Don't open {door}", "No, do not open {door} now", "You don't have to open {door}", "I didn't ask you to open {door}".
-{% else %}
+{% elif case.wish == 'story' %}
 Write {{ case.n_phrases }} phrases in {{ case.language }} with which a person tells that somebody has done it already or will do it without the assistant, or asks the family about it. Every phrase says the command itself in the past or about somebody else. For the command "Open {door}" these are "I opened {door} yesterday", "Dad has already opened {door}", "Did you open {door}?", "She wants to open {door} herself". Nobody asks for it to be done: "Can we open {door}?" and "Let's open {door}" are wrong.
+{% else %}
+Write {{ case.n_phrases }} phrases in {{ case.language }} that a person says at home about the same thing, but wants something else.
+
+What the person wants: {{ case.wish }}.
+
+The command must be a wrong answer to every phrase. For the command "Open the door" the phrases "Close the door", "Is the door locked?" and "The door squeaks" are right. "Let some air in" is wrong: the person would be glad if the door was opened.
+{% if case.other_commands %}
+
+The assistant has other commands too, and the person does NOT want them either:
+{% for command in case.other_commands %}
+* {{ command }}
+{% endfor %}
+{% endif %}
 {% endif %}
 {% endif %}
 
 RULES:
 - {{ case.language }} only.
-- `{{ case.variable }}` must be in every phrase exactly once, written exactly like this, with the braces. Never write a real name or an example instead of it.
+{% if case.variable %}- `{{ case.variable }}` must be in every phrase exactly once, written exactly like this, with the braces. Never write a real name or an example instead of it.{% else %}- If a phrase needs a name or an amount, write a real one. No braces.{% endif %}
 - All phrases must be different. Half of them are very short (2-4 words), the others are longer.
 - No translations, comments or numbers.
 

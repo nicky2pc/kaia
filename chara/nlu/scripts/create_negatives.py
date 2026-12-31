@@ -61,10 +61,12 @@ def create_option_negatives(
         folder: Path | None = None,
 ) -> Path:
     """
-    Asks the LLM for phrases that have an option of a command, but are not commands: "where can I buy {dish}" for "how to cook {dish}".
-    The classifiers of Chroma learn from them to tell the commands from the other phrases about the same things.
-    Each variable in each language has a run of its own in `folder`/option-negatives/<hash of the model and the prompts>, so only
-    the variables whose commands have changed are asked about again. Returns the path to `folder`/option-negatives.json.
+    Asks the LLM for phrases that have an option of a command, but are not commands: "where can I buy {dish}" for "how to cook {dish}",
+    and for phrases about the same thing as each command: "turn off the light" for "turn on the light".
+    The classifiers of Chroma and the slots model learn from them to tell the commands from the other phrases about the same things.
+    Each variable and each command in each language has a run of its own in `folder`/option-negatives/<hash of the model and the prompts>,
+    so only the variables whose commands have changed are asked about again. The prompts about a command name the other commands,
+    so all of these are asked again if any command has changed. Returns the path to `folder`/option-negatives.json.
     """
     if folder is None:
         folder = default_ultimate_nlu_folder()

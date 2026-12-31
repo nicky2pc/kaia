@@ -13,7 +13,7 @@ from brainbox.framework.controllers.architecture import ControllerRegistry
 from foundation_kaia.marshalling import FileLike
 from foundation_kaia.misc import Loc
 from chara.common import Chara
-from chara.nlu.datasets.negatives.negative_case import OPTION_NEGATIVE_WISHES
+from chara.nlu.datasets.negatives.negative_case import COMMAND_NEGATIVE_WISHES, OPTION_NEGATIVE_WISHES
 from chara.nlu.scripts import create_negatives, create_option_negatives, deploy_ultimate_nlu, train_ultimate_nlu
 from chara.nlu.scripts.common import training_folder
 from chara.nlu.nlu_training import NluTrainingReport
@@ -42,7 +42,10 @@ class OllamaMock(ISelfManagingDecider):
 
 
 class OptionOllamaMock(ISelfManagingDecider):
-    """Phrases about the variable of the prompt, then without it, with its name translated, with two of them, and with an option instead"""
+    """
+    Phrases about the variable of the prompt, then without it, with its name translated, with two of them, and with an option instead.
+    If the prompt is about a command, a phrase without a variable and one with it
+    """
     numbers = count()
 
     def __init__(self):
@@ -55,6 +58,8 @@ class OptionOllamaMock(ISelfManagingDecider):
         self, prompt: str, system_prompt: str | None = None, options: Ollama.Options | None = None, image: FileLike | None = None
     ) -> str:
         self.prompts.append(prompt)
+        if 'No braces' in prompt:
+            return f'- turn it off {next(self.numbers)} times\n- where is {{it}}'
         variable = prompt.split('` stands for')[0].split('`')[-1]
         phrases = (
             f'“is `{variable}` new?”',
@@ -130,9 +135,11 @@ class CreateOptionNegativesTestCase(TestCase):
         with BrainBox.Api.serverless_test([ollama]) as api:
             Chara.Apis.brainbox_api = api
             path = create_option_negatives(list(templates), model, languages, folder)
-        self.prompts = ollama.prompts
+        self.prompts = [prompt for prompt in ollama.prompts if 'No braces' not in prompt]
+        self.command_prompts = [prompt for prompt in ollama.prompts if 'No braces' in prompt]
         self.languages = {phrase['text']: phrase['language'] for phrase in json.loads(path.read_text())}
-        return list(self.languages)
+        self.command_phrases = [phrase for phrase in self.languages if 'turn it off' in phrase]
+        return [phrase for phrase in self.languages if phrase not in self.command_phrases]
 
     def test_phrases_have_the_variable(self):
         with Loc.create_test_folder() as folder:
@@ -229,6 +236,23 @@ class CreateOptionNegativesTestCase(TestCase):
         with Loc.create_test_folder() as folder:
             self.assertEqual([], self.create(folder, TestbedIntents.good_night))
         self.assertEqual([], self.prompts)
+
+    def test_phrases_about_each_command(self):
+        with Loc.create_test_folder() as folder:
+            self.create(folder, TestbedIntents.light, TestbedIntents.good_night)
+            prompts = self.command_prompts
+            # Nothing has changed, so nothing is asked again
+            self.create(folder, TestbedIntents.light, TestbedIntents.good_night)
+        self.assertEqual(2*2*len(COMMAND_NEGATIVE_WISHES), len(prompts))
+        self.assertEqual([], self.command_prompts)
+        self.assertEqual(len(prompts), len(self.command_phrases))
+        opposite = next(prompt for prompt in prompts if 'the opposite of the command' in prompt)
+        its_own, others = opposite.split('The assistant has other commands too')
+        self.assertIn('* Turn on the light\n', its_own)
+        self.assertIn('* Turn on the light in the {room}\n', its_own)
+        self.assertNotIn('Good night', its_own)
+        self.assertIn('* Good night\n', others)
+        self.assertNotIn('Turn on the light', others)
 
 
 class TrainUltimateNluTestCase(TestCase):

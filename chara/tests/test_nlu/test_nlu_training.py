@@ -213,11 +213,11 @@ class NluTrainingPipelineTestCase(TestCase):
     def test_phrases_with_options_are_a_collection_of_their_own(self):
         chroma = ChromaMock()
         # An option inside an agreement, "two apples", has no pattern
-        self.run_pipeline(
-            WhisperKenLMMock(), chroma, [], [*TEXT_DATASET, *OPTION_DATASET, WITHOUT_PATTERN], option_negatives=OPTION_NEGATIVES * 2
-        )
+        dataset, about_command = [*TEXT_DATASET, *OPTION_DATASET, WITHOUT_PATTERN], dict(text='end the call', language='en')
+        self.run_pipeline(WhisperKenLMMock(), chroma, [], dataset, option_negatives=[*OPTION_NEGATIVES * 2, about_command])
         self.assertEqual([
             dict(text='call X in 5 minutes', intent='call', language='en'),
             dict(text='позвони X (срочно)', intent='call', language='ru'),
             dict(text='where is X', intent='none', language='en'),
         ], chroma.collections[OPTION_COLLECTION])
+        self.assertIn(dict(text='end the call', intent='none', language=''), chroma.collections[None])

@@ -1,4 +1,5 @@
-from dataclasses import dataclass
+import itertools
+from dataclasses import dataclass, field
 from typing import Iterable
 from grammatron import OptionsDub, Template
 from chara.common import ICase
@@ -18,6 +19,16 @@ OPTION_NEGATIVE_WISHES = (
     'prohibition',
     'story',
 )
+# The same for the thing that a command is about: "Turn off the light" and "Dim the light" for "Turn on the light"
+COMMAND_NEGATIVE_WISHES = (
+    'the opposite of the command, or to set, change or cancel the same thing',
+    'to change how strong, loud, bright, fast or long it is, or to go on to the next one',
+    'to know something about it that the command does not tell',
+    'to find, buy, repair or plan something in connection with it',
+    'nothing from the assistant: it is a memory, an opinion, a complaint, a plan, or a question to another person in the room',
+    'prohibition',
+    'story',
+)
 
 
 @dataclass
@@ -29,19 +40,21 @@ class NegativeCase(ICase):
 
 @dataclass
 class OptionNegativeCase(ICase):
-    """Phrases with an option of the commands, which are none of these commands"""
-    variable: str  # with the braces, as in the commands
+    """Phrases with an option of the commands, or about the same thing as one command, which are none of these commands"""
+    variable: str | None  # with the braces, as in the commands. None for the phrases about the same thing as one command
     description: str | None
-    commands: list[str]  # all the commands that have this variable
+    commands: list[str]  # all the commands that have this variable, or all the phrases of one command
     language: str
-    wish: str  # one of OPTION_NEGATIVE_WISHES
+    wish: str  # one of OPTION_NEGATIVE_WISHES, or of COMMAND_NEGATIVE_WISHES if there is no variable
     phrase: str | None = None
+    other_commands: list[str] = field(default_factory=list)  # of the assistant, if there is no variable
 
     @staticmethod
     def create(templates: Iterable[Template], languages: Iterable[str]) -> 'list[list[OptionNegativeCase]]':
-        """The cases for each language and each variable with options that these commands have"""
+        """The cases for each language and each variable with options that these commands have, and for each command"""
         commands, descriptions = {}, {}
-        for parsed in (alternative for t in templates for first in ParsedTemplate.parse(t) for alternative in first.all_alternatives):
+        by_template = [[alternative for first in ParsedTemplate.parse(t) for alternative in first.all_alternatives] for t in templates]
+        for parsed in itertools.chain(*by_template):
             with_options = {
                 f'{{{variable.name}}}': variable.description
                 for variable in parsed.variables if isinstance(variable.dub, OptionsDub)
@@ -56,4 +69,13 @@ class OptionNegativeCase(ICase):
                 for wish in OPTION_NEGATIVE_WISHES
             ]
             for language in languages for variable in commands
+        ] + [
+            [
+                OptionNegativeCase(
+                    None, None, [parsed.representation for parsed in phrases], language, wish,
+                    other_commands=[others[0].representation for others in by_template if others is not phrases],
+                )
+                for wish in COMMAND_NEGATIVE_WISHES
+            ]
+            for language in languages for phrases in by_template
         ]

@@ -38,8 +38,8 @@ def create_negative_request(
 def create_option_negative_request(source: ILLM, n_phrases: int = 10) -> LLMRequest[OptionNegativeCase, str]:
     def to_jinja_model(case: OptionNegativeCase) -> dict:
         return dict(
-            variable=case.variable, description=case.description, commands=case.commands, wish=case.wish,
-            language=_LANGUAGE_NAMES.get(case.language, case.language), n_phrases=n_phrases,
+            variable=case.variable, description=case.description, commands=case.commands, other_commands=case.other_commands,
+            wish=case.wish, language=_LANGUAGE_NAMES.get(case.language, case.language), n_phrases=n_phrases,
         )
 
     path = Path(__file__).parent / 'option_negative_template.jinja'

@@ -87,15 +87,17 @@ class NluTrainingPipeline:
         text_dataset: records with `text`, `intent`, `language`, `pattern` and `options`, as produced by TextDatasetPipeline.
         The pattern is the text with the names of the variables instead of the options: "how to cook {dish}".
         negatives: phrases that are not commands, as produced by create_negatives.
-        option_negatives: records with `language` and `text`, "where can I buy {dish}", as produced by create_option_negatives.
-        Empty if no command has options.
+        option_negatives: records with `language` and `text`, "where can I buy {dish}" or "turn off the light", as produced by
+        create_option_negatives. If the commands have options, some must have them too.
         voice_samples: records with `file` (path to the audio) and `text`, the text being one of text_dataset.
         """
         if any('options' not in record for record in text_dataset):
             raise ValueError('The dataset is of an older version, run create_dataset to rebuild it')
-        option_negatives = _without_commands(text_dataset, option_negatives)
-        option_utterances = _option_utterances(text_dataset, option_negatives)
-        negative_utterances = _negative_utterances(text_dataset, negatives, option_negatives, self.seed)
+        option_utterances = _option_utterances(text_dataset, _without_commands(text_dataset, option_negatives))
+        negative_utterances = [
+            dict(text=text, intent=NO_INTENT, language='')
+            for text in negative_texts(text_dataset, negatives, option_negatives, self.seed)
+        ]
         if len(negative_utterances) == 0:
             raise ValueError('There are no phrases that are not commands, run create_negatives')
         negatives_count = int(len(negative_utterances) * self.test_share)
@@ -262,23 +264,23 @@ def _without_commands(records: list[dict], option_negatives: list[dict]) -> list
     def words(text: str) -> tuple[str, ...]:
         return tuple(_words(_VARIABLE.sub(ANY_OPTION, text)))
 
-    commands = {words(record['pattern']) for record in records}
+    commands = {words(record[key]) for record in records for key in ('pattern', 'text')}
     return [phrase for phrase in option_negatives if words(phrase['text']) not in commands]
 
 
-def _negative_utterances(records: list[dict], negatives: list[str], option_negatives: list[dict], seed: int) -> list[dict]:
+def negative_texts(records: list[dict], negatives: list[str], option_negatives: list[dict], seed: int = 0) -> list[str]:
     """
     The phrases that are not commands, shuffled. The variables get random options as the commands have them in the same language:
     if "Küche" was only in the commands, it would be a sign of a command.
     """
     options, rnd, texts = _said_options(records), random.Random(seed), list(negatives)
-    for phrase in option_negatives:
+    for phrase in _without_commands(records, option_negatives):
         of_language = options.get(phrase['language'], {})
         if set(_VARIABLE.findall(phrase['text'])) <= of_language.keys():
             text = _VARIABLE.sub(lambda match: rnd.choice(of_language[match[1]]), phrase['text'])
             texts.append(join_articles(text, phrase['language']))
     texts = list(dict.fromkeys(texts))
-    return [dict(text=text, intent=NO_INTENT, language='') for text in rnd.sample(texts, len(texts))]
+    return rnd.sample(texts, len(texts))
 
 
 def _said_options(records: list[dict]) -> dict[str, dict[str, list[str]]]:
@@ -296,6 +298,7 @@ def _option_utterances(records: list[dict], negatives: list[dict]) -> list[dict]
     utterances = [dict(text=r['pattern'], intent=r['intent'], language=r['language']) for r in records if r['pattern'] != r['text']]
     if len(utterances) == 0:
         return []
+    negatives = [phrase for phrase in negatives if _VARIABLE.search(phrase['text'])]
     if len(negatives) == 0:
         raise ValueError('There are no phrases with the options that are not commands, run create_option_negatives')
     utterances += [dict(text=phrase['text'], intent=NO_INTENT, language=phrase['language']) for phrase in negatives]

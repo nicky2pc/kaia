@@ -41,12 +41,16 @@ class NegativePipeline:
 
 
 class OptionNegativePipeline(NegativePipeline):
-    """Phrases with an option of the commands that are none of these commands. The variable stands in the place of the option"""
+    """
+    Phrases with an option of the commands, or about the same thing as a command, that are none of these commands.
+    The variable stands in the place of the option.
+    """
     def _strip(self, case: OptionNegativeCase, text: str) -> str:
         text = super()._strip(case, text).replace('`', '').strip(' "“”„«»')
-        return re.sub(r'\{+[^{}]*\}+', case.variable, text)  # LLMs translate the name of the variable
+        # LLMs translate the name of the variable
+        return re.sub(r'\{+[^{}]*\}+', case.variable, text) if case.variable else text
 
     def __call__(self, cases: list[OptionNegativeCase]) -> list[OptionNegativeCase]:
         cases = self._generate(cases).raise_if_any_error().cases
-        # Small models forget the variable, or write it twice
-        return [case for case in cases if case.phrase.count(case.variable) == 1]
+        # Small models forget the variable, or write it twice, or write one where they were asked for a real name
+        return [case for case in cases if (case.phrase.count(case.variable) == 1 if case.variable else '{' not in case.phrase)]

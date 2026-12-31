@@ -14,6 +14,11 @@ MOODS = (
     "User is angry because of the previous unsuccessful attempts, speaks accordingly",
     "User is in a good mood and speaks with assistant as if it was a real person",
     'User tells what is going on or why they need it, and gives the command in the same breath',
+    'User says what they need in their own words, not in those of the command: with other verbs, with idioms, or by a question '
+    'that the command answers',
+    'User does not command, but says what they want or need to have or to happen',
+    'User adds a detail that the command has no words for: what it is about, what it is for, for which day it is, '
+    'or what to do then, but no names',
 )
 
 
